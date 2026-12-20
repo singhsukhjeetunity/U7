@@ -44,6 +44,11 @@ For each stage: set one account's "Force stage (testing)", Save & apply, check R
 - [ ] That account shows IN TRADE (adopted), a HIGH "CHECK ACCOUNT" To-Do appears, it does NOT get another entry.
 - [ ] Accounts that already traded today don't trade again. Day P&L is the same as before the restart.
 
+## Eval pass rules (v13)
+- [ ] One big day on a Lucid Flex eval: Status shows "target hit but best day ... needs $X total", no ACTIVATE FUNDED.
+- [ ] Consistency guard: after a ~$450 day on a 25K Lucid Flex eval, the account shows "paused today".
+- [ ] Place a position by hand with no stop: within ~5 s U7 attaches stop + target and adds a CHECK ACCOUNT to-do.
+
 ## Other checks
 - [ ] Ledger: add an Eval fee and a Payout with the form; totals update; reopen U7 and both rows are still there.
 - [ ] Reset history with the bot running: refused. Stopped: warning (No is default), then typing box; the red button

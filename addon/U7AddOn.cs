@@ -63,6 +63,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         public double SplitPct { get; set; }         // trader share, informational
         public string Automation { get; set; }       // Allowed | Unverified | Banned (Banned = engine will not trade these accounts)
         public string RulesVerified { get; set; }    // date you last checked the firm's rules
+        public double EvalConsistencyPct { get; set; } // eval: best day must be <= this % of total eval profit (0 = no rule)
+        public int EvalMinDays { get; set; }         // eval: minimum trading days before it can pass (0 = no rule)
         public PXFirm() { Firm = "NewFirm"; Company = ""; Plan = ""; DrawdownType = "EOD"; MaxContracts = 50; RulesVerified = ""; }
     }
 
@@ -385,6 +387,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "OneReversionPerSession", "true" }, // Sequential: only one reversion per session across all accounts (JJ rule)
             new[] { "MaxEntriesPerBar", "3" },         // Parallel mode only: max accounts entering on one signal bar
             new[] { "MaxTotalContracts", "0" },        // 0 = off; cap on total open contracts across accounts
+            new[] { "EvalConsistencyGuard", "true" },  // evals: stop new entries for the day when today's profit nears the consistency limit
+            new[] { "EvalDayCapPct", "0.9" },          // ... at this share of (consistency % x target)
             new[] { "DailyLossGuardPct", "0.8" },      // stop an account at this share of the firm's daily loss limit
             new[] { "ExpectedWinRate", "0.52" },       // from public backtests of the setup
             new[] { "DecayWindow", "100" },
@@ -448,6 +452,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                     Settings.Add(new PXSetting { Key = "MigratedV11", Value = "1" });
                 }
                 foreach (PXFirm f in Firms) { if (f.Company == null) f.Company = ""; if (f.Plan == null) f.Plan = ""; }
+                if (!Settings.Any(x => x.Key == "MigratedV13"))
+                {
+                    foreach (PXFirm f in Firms) if (f.EvalConsistencyPct == 0 && f.EvalMinDays == 0) SetEvalRules(f);
+                    Settings.Add(new PXSetting { Key = "MigratedV13", Value = "1" });
+                }
                 foreach (PXFirm d in DefaultFirms())
                 {
                     PXFirm ex = Firms.FirstOrDefault(x => x.Firm == d.Firm);
@@ -580,7 +589,28 @@ namespace NinjaTrader.NinjaScript.AddOns
                 F("Alpha", "Standard", 150, ban, 0, 4500, 3000, 150, 0, 0, 0, 0, 0, 0, 0, 0, 0, bn),
                 F("Earn2Trade", "Gauntlet", 150, ban, 0, 4500, 3300, 150, 0, 0, 0, 0, 0, 0, 0, 0, 0, bn)
             };
+            foreach (PXFirm x in all) SetEvalRules(x);
             return all;
+        }
+
+        // Eval consistency and minimum days by plan (third-party summaries, 2026-12-20; confirm on the firm's site).
+        static void SetEvalRules(PXFirm x)
+        {
+            string k = (x.Company + " " + x.Plan).Trim();
+            double c = 0; int d = 0;
+            switch (k)
+            {
+                case "Lucid Flex": c = 40; break;
+                case "Lucid Pro": c = 40; break;
+                case "Tradeify Select Flex": c = 40; d = 3; break;
+                case "MFFU Rapid": c = 50; d = 2; break;
+                case "MFFU Pro": c = 50; d = 2; break;
+                case "MFFU Builder": d = 1; break;
+                case "FundedNext Flex": c = 40; break;
+                case "FTMO Pro": c = 50; break;
+                case "FTMO Growth": c = 40; break;
+            }
+            x.EvalConsistencyPct = c; x.EvalMinDays = d;
         }
 
         // v10 and older firm names -> v11 names (company + plan + size).
@@ -598,11 +628,22 @@ namespace NinjaTrader.NinjaScript.AddOns
         };
 
         // Profit target used for an eval: the account's own value, else the firm's, else 6% of size.
-        public static double TargetFor(PXAccount a, PXFirm f)
+        public static double BaseTarget(PXAccount a, PXFirm f)
         {
             if (a.ProfitTarget > 0) return a.ProfitTarget;
             if (f != null && f.ProfitTarget > 0) return f.ProfitTarget;
             return a.SizeK * 60.0;
+        }
+
+        // Set by the engine: total eval profit needed so the best day is within the consistency rule (best day / pct).
+        public static readonly Dictionary<string, double> ConsistencyTarget = new Dictionary<string, double>();
+
+        // Profit target actually needed: the base target, raised if one big day means the consistency rule needs more.
+        public static double TargetFor(PXAccount a, PXFirm f)
+        {
+            double t = BaseTarget(a, f), c;
+            lock (ConsistencyTarget) { if (ConsistencyTarget.TryGetValue(a.Account ?? "", out c) && c > t) t = c; }
+            return t;
         }
 
         // NY = public (9:30 open, trades stop after 11:00, reversion within first 35 min).
@@ -665,6 +706,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "SignalCooldownBars", new[] { "2 Strategy", "Overlap: ignore new signals for this many bars after one is taken." } },
             { "OneReversionPerSession", new[] { "2 Strategy", "FairValue: only one reversion per session." } },
             { "MaxEntriesPerBar", new[] { "2 Strategy", "Parallel mode only: max accounts entering on one signal." } },
+            { "EvalConsistencyGuard", new[] { "4 Safety", "Evals with a consistency rule: no new entries for the day once today's profit nears the biggest day the rule allows." } },
+            { "EvalDayCapPct", new[] { "4 Safety", "How close to that biggest allowed day to stop (0.9 = 90%)." } },
             { "EvalNearTargetPct", new[] { "3 Risk stages", "Eval profit at or above this share of the target = EVAL_NEAR_TARGET." } },
             { "FundedNearPayoutPct", new[] { "3 Risk stages", "Funded profit at or above this share of the payout goal = FUNDED_NEAR_PAYOUT." } },
             { "LowBufferPct", new[] { "3 Risk stages", "Buffer below this share of max drawdown = LOW_BUFFER stage." } },
@@ -1251,6 +1294,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         public bool PayoutAlerted;
         public string Stage = "", NextPlan = "", Sig = "", StratName = "";
         public double Rr;
+        public Dictionary<string, double> DayPnl = new Dictionary<string, double>();   // trading day -> P&L, current State only
+        public string DayPnlState = "";
+        public DateTime DaySaved = DateTime.MinValue;
+        public string EvalInfo = "";
+        public DateTime LastGuard = DateTime.MinValue;
     }
 
     public class PXEngine
@@ -1358,6 +1406,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             accts[a.Account] = ac;
             if (hooked.Add(a.Account)) ac.ExecutionUpdate += OnExec;
             LoadPeak(r, a);
+            LoadDays(r, a);
             return r;
         }
 
@@ -1843,6 +1892,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     if (!Running) return;
                     CheckAccounts();
+                    GuardBrackets();
                     if (planDate != DateTime.Now.Date) { planDate = DateTime.Now.Date; PXPlanner.Build(); RollCheck(true); }
                     // detect closes that were not ours (flatten, manual)
                     foreach (PXRuntime r in rt.Values)
@@ -1937,6 +1987,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             else
                 r.Floor = init - f.MaxDrawdown;
 
+            TrackDay(r, a, eq);
+
             if (inst != null)
             {
                 PXPlan np = PXRisk.Plan(a, f, eq, r.Floor, r.DayStart, inst.MasterInstrument.PointValue, 0);
@@ -1953,10 +2005,29 @@ namespace NinjaTrader.NinjaScript.AddOns
             double profit = eq - a.StartBalance;
             if (a.State.Equals("Eval", StringComparison.OrdinalIgnoreCase))
             {
-                if (profit >= PXStore.TargetFor(a, f))
+                string why;
+                bool flat = IsFlat(ac);
+                if (EvalPassed(r, a, f, eq, flat, out why))
                 {
-                    PXStore.AddAction(1, "ACTIVATE FUNDED", r.Account, a.Firm, a.SizeK + "K eval passed (profit " + profit.ToString("F0") + "). 1) Activate the funded account at the firm. 2) Accounts tab: State=Funded, StartBalance=new balance, CycleStart=today, tick Enabled.");
+                    PXStore.AddAction(1, "ACTIVATE FUNDED", r.Account, a.Firm, a.SizeK + "K eval passed (" + why + "). 1) Check the firm shows it passed. 2) Activate the funded account at the firm. 3) Accounts tab: State=Funded, StartBalance=new balance, CycleStart=today, tick Enabled.");
                     HaltAccount(r, ac, "eval passed"); return;
+                }
+                // target reached with a trade still open: close it to lock the pass in; the pass is checked again once flat
+                if (!flat && profit >= PXStore.TargetFor(a, f) && r.EvalInfo.StartsWith("ready"))
+                {
+                    PXStore.Log(r.Account, "target reached with an open position: flattening to lock it in");
+                    try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                }
+                // consistency guard: stop new entries today once today's profit is near the largest day the rule allows
+                double cp = f.EvalConsistencyPct;
+                if (cp > 0 && PXStore.B("EvalConsistencyGuard", true) && !r.HaltedToday)
+                {
+                    double dayMax = cp / 100.0 * PXStore.BaseTarget(a, f) * PXStore.D("EvalDayCapPct", 0.9);
+                    if (eq - r.DayStart >= dayMax)
+                    {
+                        r.HaltedToday = true;
+                        PXStore.Log(r.Account, "CONSISTENCY GUARD: today +" + (eq - r.DayStart).ToString("F0") + " >= $" + dayMax.ToString("F0") + ", no new entries today");
+                    }
                 }
             }
             else
@@ -1994,10 +2065,124 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // ---------------- eval pass rules
+        // Daily P&L per trading day for the account's current State, kept in state\<account>.days (date;pnl;state).
+        static string DaysPath(PXRuntime r) { return Path.Combine(PXStore.Dir, "state", r.Account + ".days"); }
+
+        void LoadDays(PXRuntime r, PXAccount a)
+        {
+            r.DayPnl.Clear(); r.DayPnlState = a.State ?? "";
+            try
+            {
+                if (!File.Exists(DaysPath(r))) return;
+                foreach (string line in File.ReadAllLines(DaysPath(r)))
+                {
+                    string[] p = line.Split(';');
+                    double v;
+                    if (p.Length == 3 && p[2] == r.DayPnlState && double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) r.DayPnl[p[0]] = v;
+                }
+            }
+            catch { }
+        }
+
+        void SaveDays(PXRuntime r)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(DaysPath(r)));
+                File.WriteAllLines(DaysPath(r), r.DayPnl.OrderBy(x => x.Key).Select(x => x.Key + ";" + x.Value.ToString("F2", CultureInfo.InvariantCulture) + ";" + r.DayPnlState).ToArray());
+                r.DaySaved = DateTime.Now;
+            }
+            catch { }
+        }
+
+        void TrackDay(PXRuntime r, PXAccount a, double eq)
+        {
+            if (r.DayPnlState != (a.State ?? "")) { r.DayPnl.Clear(); r.DayPnlState = a.State ?? ""; SaveDays(r); }   // new phase: start over
+            if (!r.DayStartSet || curDate == DateTime.MinValue) return;
+            string k = curDate.ToString("yyyy-MM-dd");
+            double v = Math.Round(eq - r.DayStart, 2), old;
+            bool changed = !r.DayPnl.TryGetValue(k, out old) || Math.Abs(old - v) >= 1;
+            r.DayPnl[k] = v;
+            if (changed && (DateTime.Now - r.DaySaved).TotalSeconds > 30) SaveDays(r);
+        }
+
+        // Passed = flat, profit >= target, enough trading days, and the best day within the consistency rule.
+        public bool EvalPassed(PXRuntime r, PXAccount a, PXFirm f, double eq, bool flat, out string why)
+        {
+            double profit = eq - a.StartBalance, target = PXStore.BaseTarget(a, f);
+            int days = r.DayPnl.Values.Count(v => Math.Abs(v) >= 1);
+            double best = r.DayPnl.Count > 0 ? r.DayPnl.Values.Max() : 0;
+            double need = target;
+            if (f.EvalConsistencyPct > 0 && best > 0) need = Math.Max(target, best * 100.0 / f.EvalConsistencyPct);
+            lock (PXStore.ConsistencyTarget) { PXStore.ConsistencyTarget[a.Account] = need; }
+            why = "profit $" + profit.ToString("F0") + " / $" + target.ToString("F0") + ", " + days + " trading day(s), best day $" + best.ToString("F0");
+            if (profit < need)
+            {
+                r.EvalInfo = profit >= target ? "target hit but best day $" + best.ToString("F0") + " is over " + f.EvalConsistencyPct + "%: needs $" + need.ToString("F0") + " total" : "";
+                return false;
+            }
+            if (f.EvalMinDays > 0 && days < f.EvalMinDays) { r.EvalInfo = "target hit, needs " + f.EvalMinDays + " trading days (has " + days + ")"; return false; }
+            if (!flat) { r.EvalInfo = "ready: closing the open trade"; return false; }
+            r.EvalInfo = "passed";
+            return true;
+        }
+
+        // ---------------- bracket guard
+        // Every few seconds: an open position in a managed account must have a working stop. If not (fill event
+        // missed, add-on restarted, a trade placed by hand), the engine takes it over and attaches a stop and target.
+        void GuardBrackets()
+        {
+            if (inst == null) return;
+            foreach (PXRuntime r in rt.Values)
+            {
+                Account ac;
+                if (!accts.TryGetValue(r.Account, out ac) || ac.ConnectionStatus != ConnectionStatus.Connected) continue;
+                if ((DateTime.Now - r.LastGuard).TotalSeconds < 5) continue;
+                r.LastGuard = DateTime.Now;
+                Position p = OpenPosition(ac);
+                if (p == null) continue;
+                if (r.InTrade && !r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds < 5) continue;   // our entry is just filling
+                if (HasWorkingStop(ac)) continue;
+                PXAccount a = AccountRow(r.Account);
+                PXFirm f = a != null ? PXStore.FindFirm(a.Firm) : null;
+                double stop = 25, rr = 1.25;
+                if (a != null && f != null)
+                {
+                    PXPlan pl = PXRisk.Plan(a, f, r.Equity > 0 ? r.Equity : a.StartBalance, r.Floor, r.DayStart, inst.MasterInstrument.PointValue, 0);
+                    if (pl.StopPts > 0) { stop = pl.StopPts; rr = pl.Rr > 0 ? pl.Rr : rr; }
+                }
+                bool was = r.InTrade;
+                r.InTrade = true; r.Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = p.Quantity;
+                if (!was) { r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted"; r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); }
+                if (r.StopPts <= 0 || !was) { r.StopPts = stop; r.TgtPts = stop * rr; r.Rr = rr; }
+                r.ExitsPlaced = false;
+                PXStore.Log(r.Account, "BRACKET GUARD: open " + p.MarketPosition + " " + p.Quantity + " had no stop; attaching stop " + r.StopPts + " / target " + Math.Round(r.TgtPts, 2));
+                PXStore.AddAction(2, "CHECK ACCOUNT", r.Account, a != null ? a.Firm : "", "An open position had no stop. U7 attached stop " + r.StopPts + " pts and target " + Math.Round(r.TgtPts, 2) + " pts from the average price. Check the Orders tab.");
+                PlaceExits(ac, r, p.AveragePrice, p.Quantity);
+            }
+        }
+
+        bool HasWorkingStop(Account ac)
+        {
+            lock (ac.Orders)
+            {
+                foreach (Order o in ac.Orders)
+                {
+                    if (o.Instrument == null || o.Instrument.FullName != inst.FullName) continue;
+                    if (o.OrderType != OrderType.StopMarket && o.OrderType != OrderType.StopLimit) continue;
+                    if (o.OrderState == OrderState.Working || o.OrderState == OrderState.Accepted || o.OrderState == OrderState.Submitted
+                        || o.OrderState == OrderState.ChangePending || o.OrderState == OrderState.ChangeSubmitted || o.OrderState == OrderState.Initialized || o.OrderState == OrderState.TriggerPending) return true;
+                }
+            }
+            return false;
+        }
+
         void HaltAccount(PXRuntime r, Account ac, string why)
         {
             r.Halted = true; r.HaltReason = why;
-            if (r.InTrade) try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+            // flatten any open position, also one the engine did not place or lost track of
+            if (r.InTrade || (inst != null && !IsFlat(ac))) try { ac.Flatten(new List<Instrument> { inst }); } catch { }
             PXStore.Log(r.Account, "HALT " + why);
         }
 
@@ -2067,6 +2252,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         string ProgressText(PXAccount a, PXRuntime r)
         {
+            if (r.Equity <= 0 || PXStore.FindFirm(a.Firm) == null) return "no data";
             double profit = r.Equity - a.StartBalance;
             if ("Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase))
             {
@@ -2241,7 +2427,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     PXAccount a = AccountRow(r.Account);
                     if (a == null) continue;
-                    string st = r.Halted ? "HALTED: " + r.HaltReason : r.Offline ? "offline" : r.HaltedToday ? "paused today"
+                    string st = r.Halted ? "HALTED: " + r.HaltReason : r.Offline ? "offline" : r.HaltedToday ? "paused today" : r.EvalInfo.Length > 0 && r.EvalInfo != "passed" ? r.EvalInfo
                         : Paused ? "paused: " + PauseReason : r.InTrade ? "IN TRADE" : "ready";
                     list.Add(new PXDash
                     {
@@ -2822,6 +3008,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             g.Columns.Add(TCol("Size K", "SizeK"));
             g.Columns.Add(CCol("Automation", "Automation", new[] { "Allowed", "Unverified", "Banned" }, "Banned firms are never traded"));
             g.Columns.Add(TCol("Eval profit target $", "ProfitTarget", "Used for every eval on this plan unless the account sets its own target."));
+            g.Columns.Add(TCol("Eval consistency %", "EvalConsistencyPct", "Eval: best day must be at most this % of total profit to pass (0 = no rule)."));
+            g.Columns.Add(TCol("Eval min days", "EvalMinDays", "Eval: minimum trading days before it can pass (0 = no rule)."));
             g.Columns.Add(TCol("Eval price $", "EvalFee", "Informational. Pre-fills the Ledger amount."));
             g.Columns.Add(TCol("Activation fee $", "ActivationFee", "Informational. Pre-fills the Ledger amount."));
             g.Columns.Add(CCol("Drawdown type", "DrawdownType", new[] { "EOD", "Trailing", "Static" }));

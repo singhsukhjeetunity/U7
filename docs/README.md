@@ -1,4 +1,20 @@
-# U7 add-on v12 - install and use (formerly PropBot)
+# U7 add-on v13 - install and use (formerly PropBot)
+
+## What changed in v13
+- Eval pass rules per plan: new Firms columns "Eval consistency %" and "Eval min days" (Lucid Flex/Pro 40%,
+  Tradeify Select Flex 40% + 3 days, MFFU Rapid/Pro 50% + 2 days, MFFU Builder 1 day, FundedNext Flex 40%,
+  FTMO Pro 50%, FTMO Growth 40%; others none - confirm on each firm's site). An eval now passes only when:
+  profit >= target, enough trading days, best day <= consistency % of total profit, and the account is flat.
+  If one big day breaks the rule, the target shown rises (best day / %), e.g. a $1,400 day on Lucid Flex needs $3,500.
+- Consistency guard (Settings: EvalConsistencyGuard, EvalDayCapPct): an eval stops new entries for the day once
+  today's profit reaches 90% of the biggest day the rule allows (Lucid Flex 25K: 40% x 1,250 x 0.9 = $450).
+- Daily P&L per account is kept in U7\state\<account>.days (history starts with v13).
+- Target reached with a trade open: the trade is closed to lock it in, then the pass is checked.
+- Halting an account (pass, breach, payout) now flattens any open position, also one U7 did not know about.
+- Bracket guard: every 5 s, any open MNQ position in a managed account without a working stop gets a stop and
+  target (stop/RR from the account's current Risk & RR rule) and a CHECK ACCOUNT to-do.
+- Accounts with no firm or no balance show "no data" instead of a negative progress figure.
+
 
 ## What changed in v12
 - Renamed to U7. File is now U7AddOn.cs, menu Control Center > New > U7, data folder Documents\NinjaTrader 8\U7.

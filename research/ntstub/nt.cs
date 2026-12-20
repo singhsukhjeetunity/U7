@@ -5,18 +5,18 @@ namespace NinjaTrader.Cbi {
  public enum Currency { UsDollar }
  public enum ConnectionStatus { Connected, Disconnected }
  public enum MarketPosition { Flat, Long, Short }
- public enum OrderState { Filled, PartFilled, Working }
+ public enum OrderState { Initialized, Submitted, Accepted, TriggerPending, Working, ChangePending, ChangeSubmitted, CancelPending, CancelSubmitted, Cancelled, Rejected, PartFilled, Filled, Unknown }
  public enum OrderAction { Buy, Sell, SellShort, BuyToCover }
- public enum OrderType { Market, Limit, StopMarket }
+ public enum OrderType { Market, Limit, StopMarket, StopLimit, MIT }
  public enum OrderEntry { Manual, Automated }
  public enum TimeInForce { Day, Gtc }
  public enum ErrorCode { NoError }
  public class Position { public Instrument Instrument; public MarketPosition MarketPosition; public double AveragePrice; public int Quantity; }
- public class Order { public string Name; public OrderState OrderState; public double AverageFillPrice; public int Filled; public int Quantity; }
+ public class Order { public string Name; public OrderState OrderState; public double AverageFillPrice; public int Filled; public int Quantity; public Instrument Instrument; public OrderType OrderType; }
  public class Execution { public Order Order; }
  public class ExecutionEventArgs : EventArgs { public Execution Execution; }
  public class PositionCollection : List<Position> {}
- public class Account { public static List<Account> All=new List<Account>(); public string Name; public ConnectionStatus ConnectionStatus; public PositionCollection Positions=new PositionCollection();
+ public class Account { public static List<Account> All=new List<Account>(); public string Name; public ConnectionStatus ConnectionStatus; public PositionCollection Positions=new PositionCollection(); public List<Order> Orders=new List<Order>();
    public double Get(AccountItem i, Currency c){return 0;} public Order CreateOrder(Instrument i, OrderAction a, OrderType t, OrderEntry e, TimeInForce f, int q, double lp, double sp, string oco, string name, DateTime gtd, object x){return null;}
    public void Submit(IEnumerable<Order> o){} public void Flatten(ICollection<Instrument> i){} public event EventHandler<ExecutionEventArgs> ExecutionUpdate; }
  public class MasterInstrument { public double PointValue; public double RoundToTickSize(double p){return p;} public NinjaTrader.Data.TradingHours TradingHours; }
