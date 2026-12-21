@@ -1,5 +1,13 @@
 # U7 add-on v13 - install and use (formerly PropBot)
 
+## Fix 2026-12-21 (bracket order errors)
+- NinjaTrader popups "can't be submitted: CancelPending" / "Buy stop can't be placed below the market" came from the
+  bracket guard attaching a stop and target again from the original entry price after price had moved past the stop.
+- Now: before placing exits, U7 checks the live price; if it is already past the stop or target it closes the trade
+  at market instead. The guard attaches exits at most once per position (waits 15 s for NinjaTrader to accept them);
+  if there is still no stop after that, it closes the position and adds a to-do. Any unfinished PB-stop or stop
+  order counts as protection. The log lists the orders it saw ("BRACKET GUARD orders seen").
+
 ## What changed in v13
 - Eval pass rules per plan: new Firms columns "Eval consistency %" and "Eval min days" (Lucid Flex/Pro 40%,
   Tradeify Select Flex 40% + 3 days, MFFU Rapid/Pro 50% + 2 days, MFFU Builder 1 day, FundedNext Flex 40%,

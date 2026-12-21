@@ -1299,6 +1299,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         public DateTime DaySaved = DateTime.MinValue;
         public string EvalInfo = "";
         public DateTime LastGuard = DateTime.MinValue;
+        public DateTime ExitsSentAt = DateTime.MinValue;
+        public int GuardTries;
     }
 
     public class PXEngine
@@ -1530,6 +1532,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (!seeded || req == null) return;
                 Bars b = req.Bars;
+                if (b.Count > 0) { LastPrice = b.GetClose(b.Count - 1); LastPriceTime = DateTime.Now; }
                 int closed = b.Count - 2;
                 while (lastProcessed < closed) { lastProcessed++; LastBarLocal = DateTime.Now; LastBarEt = ToEt(b.GetTime(lastProcessed)); ProcessBar(b, lastProcessed, true); }
             }
@@ -1829,18 +1832,36 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch (Exception ex) { PXStore.Log("engine", "OnExec error " + ex.Message); }
         }
 
+        double LastPrice;            // latest MNQ price from the data feed (forming bar's close)
+        DateTime LastPriceTime = DateTime.MinValue;
+
         void PlaceExits(Account ac, PXRuntime r, double fill, int qty)
         {
             r.EntryPrice = fill; r.ExitsPlaced = true;
             double stopPx = inst.MasterInstrument.RoundToTickSize(r.Dir > 0 ? fill - r.StopPts : fill + r.StopPts);
             double tgtPx = inst.MasterInstrument.RoundToTickSize(r.Dir > 0 ? fill + r.TgtPts : fill - r.TgtPts);
             OrderAction act = r.Dir > 0 ? OrderAction.Sell : OrderAction.BuyToCover;
+            // If price is already past the stop or the target (possible when a position is taken over late), a stop or
+            // limit there would be rejected by NinjaTrader (and its OCO partner cancelled). Close the trade at market instead.
+            double px = LastPrice;
+            if (px > 0 && (DateTime.Now - LastPriceTime).TotalSeconds < 120)
+            {
+                bool pastStop = r.Dir > 0 ? px <= stopPx : px >= stopPx;
+                bool pastTgt = r.Dir > 0 ? px >= tgtPx : px <= tgtPx;
+                if (pastStop || pastTgt)
+                {
+                    PXStore.Log(r.Account, "price " + px + " already past the " + (pastStop ? "stop " + stopPx : "target " + tgtPx) + " (entry " + fill + "): closing at market instead of placing exits");
+                    try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                    return;
+                }
+            }
             string oco = Guid.NewGuid().ToString();
             try
             {
                 Order s = ac.CreateOrder(inst, act, OrderType.StopMarket, OrderEntry.Manual, TimeInForce.Gtc, qty, 0, stopPx, oco, "PB-stop", Core.Globals.MaxDate, null);
                 Order t = ac.CreateOrder(inst, act, OrderType.Limit, OrderEntry.Manual, TimeInForce.Gtc, qty, tgtPx, 0, oco, "PB-tgt", Core.Globals.MaxDate, null);
                 ac.Submit(new[] { s, t });
+                r.ExitsSentAt = DateTime.Now;
                 PXStore.Log(r.Account, "FILL entry @" + fill + " stop " + stopPx + " target " + tgtPx);
             }
             catch (Exception ex)
@@ -2141,9 +2162,21 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if ((DateTime.Now - r.LastGuard).TotalSeconds < 5) continue;
                 r.LastGuard = DateTime.Now;
                 Position p = OpenPosition(ac);
-                if (p == null) continue;
+                if (p == null) { r.GuardTries = 0; continue; }
                 if (r.InTrade && !r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds < 5) continue;   // our entry is just filling
-                if (HasWorkingStop(ac)) continue;
+                if (HasWorkingStop(ac)) { r.GuardTries = 0; continue; }
+                // our own exits were sent less than 15 s ago: give NinjaTrader time to accept them
+                if (r.ExitsPlaced && (DateTime.Now - r.ExitsSentAt).TotalSeconds < 15) continue;
+                if (r.GuardTries >= 1)
+                {
+                    // already tried to attach a stop to this position and it still has none: close it rather than retry
+                    r.GuardTries = 0;
+                    PXStore.Log(r.Account, "BRACKET GUARD: still no working stop after attaching one, closing the position");
+                    PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "A position still had no stop after U7 attached one, so U7 closed it. Check the Orders tab and logs\\" + r.Account + ".log.");
+                    try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                    continue;
+                }
+                r.GuardTries++;
                 PXAccount a = AccountRow(r.Account);
                 PXFirm f = a != null ? PXStore.FindFirm(a.Firm) : null;
                 double stop = 25, rr = 1.25;
@@ -2157,10 +2190,23 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (!was) { r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted"; r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); }
                 if (r.StopPts <= 0 || !was) { r.StopPts = stop; r.TgtPts = stop * rr; r.Rr = rr; }
                 r.ExitsPlaced = false;
+                PXStore.Log(r.Account, "BRACKET GUARD orders seen: " + OrdersText(ac));
                 PXStore.Log(r.Account, "BRACKET GUARD: open " + p.MarketPosition + " " + p.Quantity + " had no stop; attaching stop " + r.StopPts + " / target " + Math.Round(r.TgtPts, 2));
                 PXStore.AddAction(2, "CHECK ACCOUNT", r.Account, a != null ? a.Firm : "", "An open position had no stop. U7 attached stop " + r.StopPts + " pts and target " + Math.Round(r.TgtPts, 2) + " pts from the average price. Check the Orders tab.");
                 PlaceExits(ac, r, p.AveragePrice, p.Quantity);
             }
+        }
+
+        string OrdersText(Account ac)
+        {
+            var sb = new System.Text.StringBuilder();
+            lock (ac.Orders)
+            {
+                foreach (Order o in ac.Orders)
+                    if (o.Instrument != null && o.Instrument.FullName == inst.FullName)
+                        sb.Append(o.Name + "/" + o.OrderType + "/" + o.OrderState + "; ");
+            }
+            return sb.Length == 0 ? "none" : sb.ToString();
         }
 
         bool HasWorkingStop(Account ac)
@@ -2170,9 +2216,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 foreach (Order o in ac.Orders)
                 {
                     if (o.Instrument == null || o.Instrument.FullName != inst.FullName) continue;
-                    if (o.OrderType != OrderType.StopMarket && o.OrderType != OrderType.StopLimit) continue;
-                    if (o.OrderState == OrderState.Working || o.OrderState == OrderState.Accepted || o.OrderState == OrderState.Submitted
-                        || o.OrderState == OrderState.ChangePending || o.OrderState == OrderState.ChangeSubmitted || o.OrderState == OrderState.Initialized || o.OrderState == OrderState.TriggerPending) return true;
+                    if (o.OrderType != OrderType.StopMarket && o.OrderType != OrderType.StopLimit && o.Name != "PB-stop") continue;
+                    // anything not finished counts (Initialized, Submitted, Accepted, TriggerPending, Working, Change*, PartFilled)
+                    if (o.OrderState != OrderState.Filled && o.OrderState != OrderState.Cancelled && o.OrderState != OrderState.Rejected
+                        && o.OrderState != OrderState.CancelPending && o.OrderState != OrderState.CancelSubmitted && o.OrderState != OrderState.Unknown) return true;
                 }
             }
             return false;
