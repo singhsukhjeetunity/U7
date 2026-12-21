@@ -3383,7 +3383,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 int added = 0;
                 foreach (Account a in list)
                 {
-                    if (a.Name.StartsWith("Sim101") || a.Name.StartsWith("Playback")) continue;
+                    if (a.Name.StartsWith("Playback")) continue;   // Sim101 is imported too (it is a normal sim account)
                     if (accounts.Any(x => x.Account == a.Name)) continue;
                     double eq = a.Get(AccountItem.NetLiquidation, Currency.UsDollar);
                     int size = 50;
