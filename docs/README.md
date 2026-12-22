@@ -1,4 +1,22 @@
-# U7 add-on v13 - install and use (formerly PropBot)
+# U7 add-on v13.1 - install and use (formerly PropBot)
+
+## What changed in v13.1 (hedge guard)
+- Firms ban holding long on one of your accounts and short on another at the same time (checked 2026-12-22 on
+  Lucid, MyFundedFutures, FundedNext Futures and TradeDay help pages; Lucid also bans it across different firms
+  and across correlated products such as NQ and ES).
+- Before every entry (signals and Test buttons) U7 lists what every Accounts-tab account holds or is entering:
+  open positions (partial fills included), working Buy/SellShort orders in a product group the account is flat in,
+  and U7 entries sent but not yet filled. If the new entry would be the opposite side in the same product group,
+  that account is skipped: in Overlap/Sequential the signal goes to the next account by priority, in Parallel the
+  account sits that signal out. Log line: `SKIP hedge guard: wants Short MNQ at MFFU, but M1 (MFFU) has open 3 MNQ Long [EQUITY]`.
+  The Health panel counts hedge-guard skips today.
+- Settings (4 Safety): `HedgeGuard` = Firm (default: same company, so Lucid Flex and Lucid Pro count as one firm),
+  All (any of your accounts) or Off. `HedgeCrossFirm` = Lucid (companies whose rules also ban hedging against your
+  accounts at other firms; with HedgeGuard=Firm, an entry is checked against every firm when either side is one of them).
+- Product groups: equities (NQ MNQ ES MES YM MYM RTY M2K), metals, energies, rates, FX, crypto, grains. A firm row
+  with no Company uses its Firm name.
+- Sim check: two Sim accounts on the same firm, Test LONG on one, then Test SHORT on the other: the second must say
+  "No trade" and its log must show `SKIP hedge guard`. Logic tests: `research/ntstub/hedge/` (21 scenarios).
 
 ## Fix 2026-12-21 (bracket order errors)
 - NinjaTrader popups "can't be submitted: CancelPending" / "Buy stop can't be placed below the market" came from the

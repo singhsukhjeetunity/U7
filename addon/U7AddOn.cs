@@ -36,6 +36,9 @@ using NinjaTrader.NinjaScript;
 // v9: Practice strategy (placeholder, ~25 signals/day), risk & RR by account STAGE (Risk & RR tab),
 //     status light + health checks, monthly Goals -> daily PLAN items, risk preview, test trade,
 //     restart-safe state (open positions adopted, trades/day and day start restored), live Save & apply.
+// v13.1: hedge guard. Before every entry, skip any account whose entry would be the opposite side of a position
+//     or working entry in the same product group on another account at the same company (and, for companies in
+//     HedgeCrossFirm such as Lucid, at any firm). See PXHedge and the HedgeGuard / HedgeCrossFirm settings.
 // =====================================================================================
 namespace NinjaTrader.NinjaScript.AddOns
 {
@@ -387,6 +390,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "OneReversionPerSession", "true" }, // Sequential: only one reversion per session across all accounts (JJ rule)
             new[] { "MaxEntriesPerBar", "3" },         // Parallel mode only: max accounts entering on one signal bar
             new[] { "MaxTotalContracts", "0" },        // 0 = off; cap on total open contracts across accounts
+            new[] { "HedgeGuard", "Firm" },            // v13.1: Firm = no opposite sides at one company (+ HedgeCrossFirm); All = none across any accounts; Off
+            new[] { "HedgeCrossFirm", "Lucid" },       // v13.1: companies whose rules also ban hedging against accounts at other firms (; separated)
             new[] { "EvalConsistencyGuard", "true" },  // evals: stop new entries for the day when today's profit nears the consistency limit
             new[] { "EvalDayCapPct", "0.9" },          // ... at this share of (consistency % x target)
             new[] { "DailyLossGuardPct", "0.8" },      // stop an account at this share of the firm's daily loss limit
@@ -715,6 +720,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "MinOneContract", new[] { "4 Safety", "Trade 1 contract when the rule's risk is below one contract but it still fits under the caps." } },
             { "RaiseToWinDayMin", new[] { "4 Safety", "Funded: size up so a win counts as a winning day, if it fits under the caps." } },
             { "MaxTotalContracts", new[] { "4 Safety", "Cap on open contracts across all accounts (0 = off)." } },
+            { "HedgeGuard", new[] { "4 Safety", "Firm = skip an entry that is opposite to a position or working entry in the same product group on another account at the same company. All = at any firm. Off = no check." } },
+            { "HedgeCrossFirm", new[] { "4 Safety", "With HedgeGuard=Firm: companies whose rules also ban hedging against your accounts at other firms, ; separated (Lucid does)." } },
             { "DailyLossGuardPct", new[] { "4 Safety", "Stop an account for the day at this share of the firm's daily loss limit." } },
             { "HeartbeatMinutes", new[] { "4 Safety", "Status turns red if no new bar arrives for this long while the market is open." } },
             { "AllowTestOnNonSim", new[] { "4 Safety", "true lets the Test buttons trade accounts without 'Sim' in the name." } },
@@ -1278,6 +1285,83 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
     }
 
+    // =====================================================================================
+    // HEDGE GUARD (v13.1)
+    // Every shortlisted firm bans holding long on one of your accounts and short on another at the same time.
+    // Lucid also counts correlated products (equities, metals, energies...) and accounts at other firms.
+    // Before an entry the engine lists what every Accounts-tab account holds or is entering (positions,
+    // working entry orders, U7 entries not yet filled) and asks Conflict() whether the new entry would be the
+    // opposite side in the same product group. If it would, that account is skipped: in Overlap/Sequential the
+    // signal goes to the next account in priority order, in Parallel the account just sits this signal out.
+    // =====================================================================================
+    public static class PXHedge
+    {
+        public class Exposure
+        {
+            public string Account = "", Company = "", Group = "", What = "";
+            public int Dir;   // +1 long, -1 short
+        }
+
+        // Products a firm would treat as correlated share a group. Anything not listed is its own group.
+        static readonly Dictionary<string, string> groups = BuildGroups();
+        static Dictionary<string, string> BuildGroups()
+        {
+            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, string> add = (g, list) => { foreach (string x in list.Split(' ')) d[x] = g; };
+            add("EQUITY", "NQ MNQ ES MES YM MYM RTY M2K EMD NKD");
+            add("METAL", "GC MGC SI SIL HG MHG PL PA");
+            add("ENERGY", "CL MCL QM NG QG RB HO BZ");
+            add("RATES", "ZB ZN ZF ZT UB TN");
+            add("FX", "6E M6E 6B M6B 6J 6A M6A 6C 6S 6N");
+            add("CRYPTO", "BTC MBT ETH MET");
+            add("GRAIN", "ZC ZS ZW ZM ZL");
+            return d;
+        }
+
+        public static string Group(string masterName)
+        {
+            string k = (masterName ?? "").Trim();
+            string g;
+            return groups.TryGetValue(k, out g) ? g : k.ToUpperInvariant();
+        }
+
+        // The firm as the hedging rules see it: the company (Lucid, MFFU...), not the plan or size.
+        public static string CompanyOf(PXFirm f, string fallback)
+        {
+            if (f != null && !string.IsNullOrWhiteSpace(f.Company)) return f.Company.Trim();
+            if (f != null && !string.IsNullOrWhiteSpace(f.Firm)) return f.Firm.Trim();
+            return (fallback ?? "").Trim();
+        }
+
+        static bool InList(string list, string company)
+        {
+            if (string.IsNullOrWhiteSpace(list) || string.IsNullOrWhiteSpace(company)) return false;
+            foreach (string x in list.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries))
+                if (x.Trim().Equals(company.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // Returns the first exposure the new entry would hedge against, or null when the entry is fine.
+        // scope: "Off" = never block; "All" = any account; anything else ("Firm") = same company, plus any pair
+        // where either company is in crossFirm.
+        public static Exposure Conflict(string company, string group, int dir, IEnumerable<Exposure> held, string scope, string crossFirm)
+        {
+            if (dir == 0 || held == null) return null;
+            string sc = (scope ?? "").Trim();
+            if (sc.Equals("Off", StringComparison.OrdinalIgnoreCase)) return null;
+            bool all = sc.Equals("All", StringComparison.OrdinalIgnoreCase);
+            bool meCross = InList(crossFirm, company);
+            foreach (Exposure e in held)
+            {
+                if (e == null || e.Dir == 0 || Math.Sign(e.Dir) == Math.Sign(dir)) continue;
+                if (!string.Equals(e.Group, group, StringComparison.OrdinalIgnoreCase)) continue;
+                if (all || meCross || InList(crossFirm, e.Company) || string.Equals(e.Company, company, StringComparison.OrdinalIgnoreCase))
+                    return e;
+            }
+            return null;
+        }
+    }
+
     public class PXRuntime
     {
         public string Account;
@@ -1336,6 +1420,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string PauseReason = "";
         public DateTime LastBarLocal = DateTime.MinValue, LastBarEt = DateTime.MinValue;
         public int SignalsToday, EntriesToday, ErrorsToday;
+        public int HedgeSkipsToday;   // v13.1: entries skipped by the hedge guard today
         public string LastSignal = "none yet";
         DateTime planDate = DateTime.MinValue;
         static readonly PXSession practiceSess = new PXSession { Name = "PRACTICE", Enabled = true, FairBarTime = 0, EndTime = 235959, ReversionMinutes = 0 };
@@ -1543,7 +1628,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         void NewDay(DateTime d)
         {
             curDate = d; sess = new Dictionary<string, SessState>();
-            SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0;
+            SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0; HedgeSkipsToday = 0;
             foreach (PXRuntime r in rt.Values)
             {
                 r.TradesToday = 0; r.TradesBySession.Clear(); r.RevBySession.Clear();
@@ -1740,6 +1825,74 @@ namespace NinjaTrader.NinjaScript.AddOns
             return entered > 0;
         }
 
+        // ---------------- hedge guard (v13.1)
+        // Returns why the entry is blocked, or null when it may go ahead.
+        string HedgeBlock(PXAccount a, PXFirm f, int sig)
+        {
+            string scope = PXStore.S("HedgeGuard", "Firm").Trim();
+            if (scope.Equals("Off", StringComparison.OrdinalIgnoreCase)) return null;
+            string cross = PXStore.S("HedgeCrossFirm", "Lucid");
+            string co = PXHedge.CompanyOf(f, a.Firm);
+            string grp = PXHedge.Group(inst.MasterInstrument.Name);
+            PXHedge.Exposure e = PXHedge.Conflict(co, grp, sig, HedgeExposures(), scope, cross);
+            if (e == null) return null;
+            return "wants " + (sig > 0 ? "Long " : "Short ") + inst.MasterInstrument.Name + " at " + co + ", but " + e.Account + " (" + e.Company + ") has " +
+                e.What + " " + (e.Dir > 0 ? "Long" : "Short") + " [" + e.Group + "]; HedgeGuard=" + scope;
+        }
+
+        // What every Accounts-tab account holds or is entering, enabled or not, by product group.
+        List<PXHedge.Exposure> HedgeExposures()
+        {
+            var list = new List<PXHedge.Exposure>();
+            List<PXAccount> rows;
+            lock (PXStore.Gate) { rows = PXStore.Accounts.ToList(); }
+            foreach (PXAccount a in rows)
+            {
+                if (a == null || string.IsNullOrEmpty(a.Account)) continue;
+                string co = PXHedge.CompanyOf(PXStore.FindFirm(a.Firm), a.Firm);
+                Account ac;
+                if (!accts.TryGetValue(a.Account, out ac)) ac = FindAccount(a.Account);
+                var held = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (ac != null)
+                {
+                    // open positions, including partly filled entries and partly filled exits
+                    lock (ac.Positions)
+                    {
+                        foreach (Position p in ac.Positions)
+                        {
+                            if (p.Instrument == null || p.MarketPosition == MarketPosition.Flat) continue;
+                            string g = PXHedge.Group(p.Instrument.MasterInstrument.Name);
+                            held.Add(g);
+                            list.Add(new PXHedge.Exposure { Account = a.Account, Company = co, Group = g,
+                                What = "open " + p.Quantity + " " + p.Instrument.MasterInstrument.Name, Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1 });
+                        }
+                    }
+                    // working orders that would open a position (Buy / SellShort) in a group the account is flat in;
+                    // in a group it already holds, they are exits or adds and the position above already counts
+                    lock (ac.Orders)
+                    {
+                        foreach (Order o in ac.Orders)
+                        {
+                            if (o.Instrument == null) continue;
+                            if (o.OrderState == OrderState.Filled || o.OrderState == OrderState.Cancelled || o.OrderState == OrderState.Rejected || o.OrderState == OrderState.Unknown) continue;
+                            int d = o.OrderAction == OrderAction.Buy ? 1 : o.OrderAction == OrderAction.SellShort ? -1 : 0;
+                            if (d == 0) continue;
+                            string g = PXHedge.Group(o.Instrument.MasterInstrument.Name);
+                            if (held.Contains(g)) continue;
+                            list.Add(new PXHedge.Exposure { Account = a.Account, Company = co, Group = g,
+                                What = "working order " + o.Name + " " + o.Instrument.MasterInstrument.Name, Dir = d });
+                        }
+                    }
+                }
+                // a U7 entry sent but not yet seen as a fill or working order
+                PXRuntime r2;
+                if (rt.TryGetValue(a.Account, out r2) && r2.InTrade && !r2.ExitsPlaced && r2.Dir != 0)
+                    list.Add(new PXHedge.Exposure { Account = a.Account, Company = co, Group = PXHedge.Group(inst.MasterInstrument.Name),
+                        What = "U7 entry in progress " + inst.MasterInstrument.Name, Dir = r2.Dir });
+            }
+            return list;
+        }
+
         PXAccount AccountRow(string name)
         {
             lock (PXStore.Gate) { return PXStore.Accounts.FirstOrDefault(x => x.Account == name); }
@@ -1753,6 +1906,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             Account ac; accts.TryGetValue(r.Account, out ac);
             if (f == null || ac == null) { PXStore.Log(r.Account, "SKIP missing firm/account"); return 0; }
             if (ac.ConnectionStatus != ConnectionStatus.Connected) { PXStore.Log(r.Account, "SKIP not connected"); return 0; }
+
+            // v13.1 hedge guard: never take the opposite side of what another account in scope holds or is entering
+            string hedge = HedgeBlock(a, f, sig);
+            if (hedge != null) { HedgeSkipsToday++; PXStore.Log(r.Account, "SKIP hedge guard: " + hedge); return 0; }
 
             UpdateOne(r, a, f, ac);
             if (r.Halted || r.HaltedToday) return 0;
@@ -2399,7 +2556,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else if (Running && offline.Count > 0) add(1, offline.Count + " of " + enabled + " accounts not connected: " + string.Join(", ", offline.Take(6).ToArray()) + (offline.Count > 6 ? "..." : ""));
                 else add(0, "Accounts: " + enabled + " enabled, " + connected + " connected, " + halted + " halted, " + inTrade + " in a trade");
                 if (ErrorsToday > 0) add(1, ErrorsToday + " order error(s) today. See logs\\<account>.log and the To-Do tab.");
-                add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries. Last signal: " + LastSignal);
+                add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries, " + HedgeSkipsToday + " hedge-guard skips. Last signal: " + LastSignal);
                 if (IsPractice) add(1, "Strategy = Practice (placeholder for testing the workflow, not an edge). Sim accounts only.");
                 int high; lock (PXStore.Gate) { high = PXStore.Todos.Count(t => !t.Done && t.Priority == 1); }
                 if (high > 0) add(1, high + " HIGH item(s) waiting on the To-Do tab.");
