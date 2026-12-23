@@ -18,6 +18,12 @@
 - Sim check: two Sim accounts on the same firm, Test LONG on one, then Test SHORT on the other: the second must say
   "No trade" and its log must show `SKIP hedge guard`. Logic tests: `research/ntstub/hedge/` (21 scenarios).
 
+## v13.4 (2026-12-23) - edge check
+- ExpectedWinRate is now "auto" (old built-in 0.52 is switched over): the expected win rate comes from each trade's
+  RR and ExpectedEdgeR (default +0.10R), e.g. 31% at RR 2.5. With 0.52 the edge check expected about +0.82R a trade
+  and would have paused a healthy strategy after 30-40 trades. You can still type a fixed rate.
+- The edge check only counts FairValue trades (Practice, Test and adopted trades are left out).
+
 ## v13.3 (2026-12-23) - firm rules checked on the firms' own sites
 - Firm rows corrected (applied to saved data only where a value is still the old built-in one, so your edits stay):
   MFFU payout buffers and Rapid contract limits, MFFU Builder 150K cap 3,500, FTMO Growth 100K/150K drawdown

@@ -402,7 +402,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "EvalConsistencyGuard", "true" },  // evals: stop new entries for the day when today's profit nears the consistency limit
             new[] { "EvalDayCapPct", "0.9" },          // ... at this share of (consistency % x target)
             new[] { "DailyLossGuardPct", "0.8" },      // stop an account at this share of the firm's daily loss limit
-            new[] { "ExpectedWinRate", "0.52" },       // from public backtests of the setup
+            new[] { "ExpectedWinRate", "auto" },       // auto = from each trade's RR and ExpectedEdgeR; or a fixed win rate such as 0.31
+            new[] { "ExpectedEdgeR", "0.10" },         // auto mode: expected average result per trade in R (backtest of NY stop 40 / RR 2.5: about +0.11R)
             new[] { "DecayWindow", "100" },
             new[] { "DecayZ", "2.5" },                 // pause when live edge is this many standard errors below expected
             new[] { "AutoPause", "true" },
@@ -465,6 +466,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 foreach (PXFirm f in Firms) { if (f.Company == null) f.Company = ""; if (f.Plan == null) f.Plan = ""; }
                 foreach (PXFirm f in Firms) { if (f.FundedDrawdownType == null) f.FundedDrawdownType = ""; if (f.FundedScaling == null) f.FundedScaling = ""; }
+                if (!Settings.Any(x => x.Key == "MigratedV134"))
+                {
+                    PXSetting ew = Settings.FirstOrDefault(x => x.Key == "ExpectedWinRate");
+                    if (ew != null && ew.Value.Trim() == "0.52") ew.Value = "auto";   // old built-in value expected far too much at RR 2.5
+                    Settings.Add(new PXSetting { Key = "MigratedV134", Value = "1" });
+                }
                 if (!Settings.Any(x => x.Key == "MigratedV132"))
                 {
                     MigrateFirmsV132();
@@ -844,7 +851,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "MarketClosures", new[] { "5 Monitoring", "Holiday closures / early closes, New York time, format yyyy-MM-dd HH:mm>yyyy-MM-dd HH:mm; separated by ;. Trades are closed 5 min before an early close; the status light knows the market is shut." } },
             { "HeartbeatMinutes", new[] { "4 Safety", "Status turns red if no new bar arrives for this long while the market is open." } },
             { "AllowTestOnNonSim", new[] { "4 Safety", "true lets the Test buttons trade accounts without 'Sim' in the name." } },
-            { "ExpectedWinRate", new[] { "5 Monitoring", "Win rate the edge-decay alarm compares live results with." } },
+            { "ExpectedWinRate", new[] { "5 Monitoring", "Win rate the edge-decay alarm expects. auto = worked out from each trade's RR so the expected result is ExpectedEdgeR; or a fixed number such as 0.31." } },
+            { "ExpectedEdgeR", new[] { "5 Monitoring", "Expected average result per FairValue trade in R, used when ExpectedWinRate is auto (backtest: about +0.11R)." } },
             { "DecayWindow", new[] { "5 Monitoring", "Number of recent trades the edge-decay alarm looks at." } },
             { "DecayZ", new[] { "5 Monitoring", "Pause when live results are this many standard errors below expected." } },
             { "AutoPause", new[] { "5 Monitoring", "true = the edge-decay alarm pauses new entries." } },
@@ -984,7 +992,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             List<PXTrade> tr;
             int window = PXStore.I("DecayWindow", 100);
-            lock (PXStore.Gate) { tr = PXStore.Trades.Skip(Math.Max(0, PXStore.Trades.Count - window)).ToList(); }
+            // only real strategy trades (not Practice, Test or adopted positions)
+            lock (PXStore.Gate) { tr = PXStore.Trades.Where(t => t.Strategy == "FairValue").ToList(); }
+            tr = tr.Skip(Math.Max(0, tr.Count - window)).ToList();
             n = tr.Count; z = 0;
             if (n < 30) return;
             double meanDiff = tr.Average(t => t.R - t.ExpR);
@@ -2165,7 +2175,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return 0;
             }
 
-            double winP = PXStore.D("ExpectedWinRate", 0.52);
+            // expected win rate: fixed, or (auto) the one that gives ExpectedEdgeR at this RR: p*RR - (1-p) = edge -> p = (1+edge)/(1+RR)
+            string ew = (PXStore.S("ExpectedWinRate", "auto") ?? "").Trim();
+            double winP;
+            if (!double.TryParse(ew, NumberStyles.Float, CultureInfo.InvariantCulture, out winP) || winP <= 0 || winP >= 1)
+                winP = Math.Min(0.95, (1 + PXStore.D("ExpectedEdgeR", 0.10)) / (1 + Math.Max(0.1, plan.Rr)));
             r.Dir = sig; r.Qty = qty; r.StopPts = plan.StopPts; r.TgtPts = plan.TgtPts; r.Rr = plan.Rr; r.Stage = plan.Stage;
             r.StratName = test ? "Test" : s.Name == "PRACTICE" ? "Practice" : "FairValue";
             r.PlannedRisk = qty * plan.StopPts * pv;
