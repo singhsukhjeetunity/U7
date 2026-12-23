@@ -12,14 +12,15 @@ namespace NinjaTrader.Cbi {
  public enum TimeInForce { Day, Gtc }
  public enum ErrorCode { NoError }
  public class Position { public Instrument Instrument; public MarketPosition MarketPosition; public double AveragePrice; public int Quantity; }
- public class Order { public string Name; public OrderState OrderState; public double AverageFillPrice; public int Filled; public int Quantity; public Instrument Instrument; public OrderType OrderType; }
+ public class Order { public string Name; public OrderState OrderState; public double AverageFillPrice; public int Filled; public int Quantity; public Instrument Instrument; public OrderType OrderType; public OrderAction OrderAction; }
  public class Execution { public Order Order; }
  public class ExecutionEventArgs : EventArgs { public Execution Execution; }
+ public class OrderEventArgs : EventArgs { public Order Order; public OrderState OrderState; public string Comments; }
  public class PositionCollection : List<Position> {}
  public class Account { public static List<Account> All=new List<Account>(); public string Name; public ConnectionStatus ConnectionStatus; public PositionCollection Positions=new PositionCollection(); public List<Order> Orders=new List<Order>();
    public double Get(AccountItem i, Currency c){return 0;} public Order CreateOrder(Instrument i, OrderAction a, OrderType t, OrderEntry e, TimeInForce f, int q, double lp, double sp, string oco, string name, DateTime gtd, object x){return null;}
-   public void Submit(IEnumerable<Order> o){} public void Flatten(ICollection<Instrument> i){} public event EventHandler<ExecutionEventArgs> ExecutionUpdate; }
- public class MasterInstrument { public double PointValue; public double RoundToTickSize(double p){return p;} public NinjaTrader.Data.TradingHours TradingHours; }
+   public void Submit(IEnumerable<Order> o){} public void Flatten(ICollection<Instrument> i){} public event EventHandler<ExecutionEventArgs> ExecutionUpdate; public event EventHandler<OrderEventArgs> OrderUpdate; }
+ public class MasterInstrument { public string Name; public double PointValue; public double RoundToTickSize(double p){return p;} public NinjaTrader.Data.TradingHours TradingHours; }
  public class Instrument { public string FullName; public MasterInstrument MasterInstrument; public static Instrument GetInstrument(string n){return null;} }
 }
 namespace NinjaTrader.Data {

@@ -18,6 +18,24 @@
 - Sim check: two Sim accounts on the same firm, Test LONG on one, then Test SHORT on the other: the second must say
   "No trade" and its log must show `SKIP hedge guard`. Logic tests: `research/ntstub/hedge/` (21 scenarios).
 
+## v13.2 (2026-12-23) - audit before the holiday test
+- Holiday calendar (Settings: MarketClosures, CME Globex equity futures, New York time): Dec 24 early close 13:15,
+  Dec 25 closed, Dec 31 no evening session, Jan 1 closed, and the 2027 holidays. On an early close or holiday halt,
+  every open trade is closed 5 minutes before it and practice signals stop 20 minutes before. The status light
+  knows the market is shut, so it does not go red on holidays.
+- Order rejections are now watched: a rejected entry frees the account at once; a rejected stop or target closes
+  the position (it would otherwise be unprotected).
+- The bracket guard leaves an account alone while it is being closed (KILL, pass, breach, early close) and skips
+  halted accounts, so it no longer re-attaches exits during a flatten.
+- Restart mid-trade: the adopted position keeps its side, size and price, and its existing stop gets 15 s to show up.
+- Practice/test flatten only runs 15:55-18:00, so a test trade placed in the evening is not closed on the next bar.
+  Adopted positions are closed at practice flatten too.
+- Breached account replaced/reset (row changed, Save & apply): drawdown peak and daily history start fresh.
+- Daily history is kept per phase and payout cycle (State + StartBalance); payout winning days use it, and
+  "REQUEST PAYOUT" only fires once the account is flat.
+- Health: warns when the Instrument setting differs from the running contract (Stop, then Start) and lists
+  positions left in another contract after a roll.
+
 ## Fix 2026-12-21 (bracket order errors)
 - NinjaTrader popups "can't be submitted: CancelPending" / "Buy stop can't be placed below the market" came from the
   bracket guard attaching a stop and target again from the original entry price after price had moved past the stop.

@@ -380,7 +380,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "MaxRiskPctOfBuffer", "0.5" },     // hard cap: never risk more than this share of the buffer on one trade
             new[] { "RaiseToWinDayMin", "true" },
             new[] { "MinOneContract", "true" },        // if the rule's risk is below 1 contract but 1 contract fits under the hard cap, trade 1 (stops low-buffer accounts stalling forever)      // funded: raise size so a win counts as a winning day, if it stays under the hard cap
-            new[] { "HeartbeatMinutes", "3" },         // status turns red if no new bar for this long while the market is open
+            new[] { "HeartbeatMinutes", "3" },
+            // CME equity futures holiday closures and early closes, New York time "start>end" (Globex, from CME's holiday calendar
+            // via third-party summaries, Dec 2026). Add next year's when CME publishes them.
+            new[] { "MarketClosures", PXCal.DefaultClosures },         // status turns red if no new bar for this long while the market is open
             new[] { "MinBodyAtr", "1.0" },
             new[] { "BosLookback", "10" },             // v8: 10 tested better than 5 on 2025-2026 MNQ data
             new[] { "MinExtensionPoints", "15" },
@@ -723,6 +726,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "HedgeGuard", new[] { "4 Safety", "Firm = skip an entry that is opposite to a position or working entry in the same product group on another account at the same company. All = at any firm. Off = no check." } },
             { "HedgeCrossFirm", new[] { "4 Safety", "With HedgeGuard=Firm: companies whose rules also ban hedging against your accounts at other firms, ; separated (Lucid does)." } },
             { "DailyLossGuardPct", new[] { "4 Safety", "Stop an account for the day at this share of the firm's daily loss limit." } },
+            { "MarketClosures", new[] { "5 Monitoring", "Holiday closures / early closes, New York time, format yyyy-MM-dd HH:mm>yyyy-MM-dd HH:mm; separated by ;. Trades are closed 5 min before an early close; the status light knows the market is shut." } },
             { "HeartbeatMinutes", new[] { "4 Safety", "Status turns red if no new bar arrives for this long while the market is open." } },
             { "AllowTestOnNonSim", new[] { "4 Safety", "true lets the Test buttons trade accounts without 'Sim' in the name." } },
             { "ExpectedWinRate", new[] { "5 Monitoring", "Win rate the edge-decay alarm compares live results with." } },
@@ -1236,6 +1240,60 @@ namespace NinjaTrader.NinjaScript.AddOns
     #endregion
 
     #region Engine
+    // Market holiday calendar (CME Globex equity index futures). Times are New York time.
+    public static class PXCal
+    {
+        public const string DefaultClosures =
+            "2026-12-24 13:15>2026-12-27 18:00;2026-12-31 17:00>2027-01-03 18:00;2027-01-18 13:00>2027-01-18 18:00;" +
+            "2027-02-15 13:00>2027-02-15 18:00;2027-03-25 17:00>2027-03-28 18:00;2027-05-31 13:00>2027-05-31 18:00;" +
+            "2027-06-18 13:00>2027-06-20 18:00;2027-07-05 13:00>2027-07-05 18:00;2027-09-06 13:00>2027-09-06 18:00;" +
+            "2027-11-25 13:00>2027-11-25 18:00;2027-11-26 13:15>2027-11-28 18:00;2027-12-23 17:00>2027-12-26 18:00";
+
+        static string cachedText;
+        static List<Tuple<DateTime, DateTime>> cached = new List<Tuple<DateTime, DateTime>>();
+
+        public static List<Tuple<DateTime, DateTime>> Closures()
+        {
+            string txt = PXStore.S("MarketClosures", DefaultClosures) ?? "";
+            if (txt == cachedText) return cached;
+            var l = new List<Tuple<DateTime, DateTime>>();
+            foreach (string part in txt.Split(';'))
+            {
+                string[] se = part.Split('>');
+                DateTime a, b;
+                if (se.Length == 2 && DateTime.TryParseExact(se[0].Trim(), "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out a)
+                    && DateTime.TryParseExact(se[1].Trim(), "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out b) && b > a)
+                    l.Add(Tuple.Create(a, b));
+            }
+            cached = l; cachedText = txt;
+            return l;
+        }
+
+        // true while a holiday closure / halt is in force
+        public static bool InClosure(DateTime et)
+        {
+            foreach (var c in Closures()) if (et >= c.Item1 && et < c.Item2) return true;
+            return false;
+        }
+
+        // Early close or halt during the day session of this New York date: its time as HHmmss, or 0 if none.
+        public static int EarlyClose(DateTime etDate)
+        {
+            foreach (var c in Closures())
+                if (c.Item1.Date == etDate.Date && c.Item1.Hour >= 9 && c.Item1.Hour < 17 && c.Item1.TimeOfDay > new TimeSpan(9, 30, 0))
+                    return c.Item1.Hour * 10000 + c.Item1.Minute * 100;
+            return 0;
+        }
+
+        // HHmmss minus some minutes
+        public static int Minus(int hhmmss, int minutes)
+        {
+            int m = (hhmmss / 10000) * 60 + (hhmmss / 100) % 100 - minutes;
+            if (m < 0) m = 0;
+            return (m / 60) * 10000 + (m % 60) * 100;
+        }
+    }
+
     public static class PXPayout
     {
         public static DateTime TradingDay(string localTime)
@@ -1248,7 +1306,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // Returns true when every payout rule is met. info = short progress text; maxReq = largest request allowed.
         // Only trades placed by this add-on are counted for winning days and consistency. Trades you place by hand are not.
-        public static bool Check(PXAccount a, PXFirm f, double equity, out string info, out double maxReq)
+        public static bool Check(PXAccount a, PXFirm f, double equity, out string info, out double maxReq, Dictionary<string, double> dayPnl = null)
         {
             maxReq = 0; info = "";
             if (f.WinDaysNeeded <= 0 && f.ConsistencyPct <= 0 && f.PayoutMin <= 0 && f.BufferAbove <= 0) { info = "no payout rules set"; return false; }
@@ -1264,6 +1322,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (d < from.Date) continue;
                     double v; days.TryGetValue(d, out v); days[d] = v + t.Pnl;
                 }
+            }
+            // The engine's balance-based daily P&L for this cycle (includes trades it did not place) wins when it has data.
+            if (dayPnl != null && dayPnl.Count > 0)
+            {
+                days.Clear();
+                foreach (KeyValuePair<string, double> kv in dayPnl) { DateTime d; if (DateTime.TryParse(kv.Key, out d)) days[d] = kv.Value; }
             }
             double profit = equity - a.StartBalance;
             int win = days.Values.Count(v => v >= f.WinDayMin && v > 0);
@@ -1491,7 +1555,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             Account ac = FindAccount(a.Account);
             if (ac == null) { r.Halted = true; r.HaltReason = "account not found in NinjaTrader"; return r; }
             accts[a.Account] = ac;
-            if (hooked.Add(a.Account)) ac.ExecutionUpdate += OnExec;
+            if (hooked.Add(a.Account)) { ac.ExecutionUpdate += OnExec; ac.OrderUpdate += OnOrder; }
             LoadPeak(r, a);
             LoadDays(r, a);
             return r;
@@ -1523,6 +1587,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     r.InTrade = true; r.ExitsPlaced = true; r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted";
                     r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
+                    Position pos = OpenPosition(ac);
+                    if (pos != null) { r.Dir = pos.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = pos.Quantity; r.EntryPrice = pos.AveragePrice; }
+                    r.ExitsSentAt = DateTime.Now;   // give its existing stop/target time to show up before the bracket guard looks
                     if (r.TradesToday < 1) r.TradesToday = 1;
                     PXStore.Log(r.Account, "ADOPTED open position found at start");
                     PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "An open position was found when the add-on started. It will not add to it. Check in the Orders tab that it has a stop and a target; if not, close it by hand.");
@@ -1548,12 +1615,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (sig == r.Sig) continue;
                     string old = r.Sig; r.Sig = sig;
                     if (r.HaltReason == "killed") continue;
+                    if (r.Halted && r.HaltReason == "breached")
+                    {
+                        // a breached account that you replaced or reset: start its drawdown peak and daily history fresh
+                        r.Peak = 0; DeletePeak(r); r.DayPnl.Clear(); SaveDays(r);
+                        lock (PXStore.ConsistencyTarget) { PXStore.ConsistencyTarget.Remove(a.Account); }
+                        r.EvalInfo = "";
+                    }
                     if (!old.Split('|')[1].Equals(a.State) ) { r.Peak = 0; DeletePeak(r); }
                     if (!a.Enabled) { r.Halted = true; r.HaltReason = "disabled"; continue; }
                     PXFirm fr = PXStore.FindFirm(a.Firm);
                     if (fr == null) { r.Halted = true; r.HaltReason = "no firm picked"; continue; }
                     if ("Banned".Equals(fr.Automation, StringComparison.OrdinalIgnoreCase)) { r.Halted = true; r.HaltReason = "firm bans automation"; continue; }
-                    if (!accts.ContainsKey(a.Account)) { Account ac = FindAccount(a.Account); if (ac == null) { r.Halted = true; r.HaltReason = "account not found in NinjaTrader"; continue; } accts[a.Account] = ac; if (hooked.Add(a.Account)) ac.ExecutionUpdate += OnExec; }
+                    if (!accts.ContainsKey(a.Account)) { Account ac = FindAccount(a.Account); if (ac == null) { r.Halted = true; r.HaltReason = "account not found in NinjaTrader"; continue; } accts[a.Account] = ac; if (hooked.Add(a.Account)) { ac.ExecutionUpdate += OnExec; ac.OrderUpdate += OnOrder; } }
                     r.Halted = false; r.HaltReason = ""; r.PayoutAlerted = false; r.PayoutInfo = "";
                     PXStore.Log(a.Account, "row changed by Save & apply: account released (" + sig + ")");
                 }
@@ -1650,7 +1724,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             lock (PXStore.Gate) { sessions = PXStore.Sessions.Where(x => x.Enabled).ToList(); }
             if (live) CheckAccounts();
 
-            if (live && t >= PXStore.I("PracticeFlatten", 155500)) FlattenSession("PRACTICE");   // also closes test trades in FairValue mode
+            // Early close / holiday halt today: close every open trade 5 minutes before it.
+            int early = PXCal.EarlyClose(et);
+            if (live && early > 0 && t >= PXCal.Minus(early, 5) && t < 180000) FlattenOpenTrades("early close " + early);
+            // Practice / test trades are closed at PracticeFlatten (day session only, so a test trade placed in the evening is not closed at once)
+            if (live && t >= PXStore.I("PracticeFlatten", 155500) && t < 180000) { FlattenSession("PRACTICE"); FlattenSession("ADOPTED"); }
             if (IsPractice) { if (live) Practice(b, i, et, t); return; }
 
             foreach (PXSession s in sessions)
@@ -1698,6 +1776,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         void Practice(Bars b, int i, DateTime et, int t)
         {
             int start = PXStore.I("PracticeStart", 93500), end = PXStore.I("PracticeEnd", 155000), flat = PXStore.I("PracticeFlatten", 155500);
+            int early = PXCal.EarlyClose(et);
+            if (early > 0) { end = Math.Min(end, PXCal.Minus(early, 20)); flat = Math.Min(flat, PXCal.Minus(early, 5)); }
             if (t >= flat) { FlattenSession("PRACTICE"); return; }
             if (Paused || t < start || t > end) return;
             int every = Math.Max(1, PXStore.I("PracticeEveryMin", 15));
@@ -1989,6 +2069,38 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch (Exception ex) { PXStore.Log("engine", "OnExec error " + ex.Message); }
         }
 
+        // Order rejections: an entry that is rejected frees the account at once; a rejected stop or target means the
+        // position is not protected (OCO cancels the partner), so it is closed at market.
+        void OnOrder(object sender, OrderEventArgs e)
+        {
+            try
+            {
+                Account ac = sender as Account;
+                if (ac == null || e.Order == null) return;
+                string n = e.Order.Name ?? "";
+                if (!n.StartsWith("PB-")) return;
+                lock (gate)
+                {
+                    PXRuntime r;
+                    if (!rt.TryGetValue(ac.Name, out r)) return;
+                    if (e.OrderState == OrderState.Rejected) { ErrorsToday++; PXStore.Log(r.Account, "REJECTED " + n + ": " + e.Comments); }
+                    if (n == "PB-entry" && (e.OrderState == OrderState.Rejected || e.OrderState == OrderState.Cancelled) && e.Order.Filled == 0 && r.InTrade && !r.ExitsPlaced)
+                    {
+                        r.InTrade = false;
+                        if (r.StratName != "Test") r.TradesToday = Math.Max(0, r.TradesToday - 1);
+                        PXStore.AddAction(2, "CHECK ACCOUNT", r.Account, "", "An entry order was " + e.OrderState.ToString().ToLowerInvariant() + ": " + e.Comments + ". The account is free again.");
+                    }
+                    else if ((n == "PB-stop" || n == "PB-tgt") && e.OrderState == OrderState.Rejected && inst != null && !IsFlat(ac))
+                    {
+                        PXStore.Log(r.Account, "exit order rejected, closing the position so it is not left without a stop");
+                        PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "A " + (n == "PB-stop" ? "stop" : "target") + " order was rejected (" + e.Comments + "), so U7 closed the position. Check the Orders tab.");
+                        try { FlatAcct(ac); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex) { PXStore.Log("engine", "OnOrder error " + ex.Message); }
+        }
+
         double LastPrice;            // latest MNQ price from the data feed (forming bar's close)
         DateTime LastPriceTime = DateTime.MinValue;
 
@@ -2008,7 +2120,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (pastStop || pastTgt)
                 {
                     PXStore.Log(r.Account, "price " + px + " already past the " + (pastStop ? "stop " + stopPx : "target " + tgtPx) + " (entry " + fill + "): closing at market instead of placing exits");
-                    try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                    try { FlatAcct(ac); } catch { }
                     return;
                 }
             }
@@ -2026,7 +2138,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 ErrorsToday++;
                 PXStore.Log(r.Account, "EXIT ORDERS FAILED, flattening: " + ex.Message);
                 PXStore.AddAction(1, "FIX", r.Account, "", "Exit orders failed, position flattened. Check the account in NinjaTrader before re-enabling.");
-                try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                try { FlatAcct(ac); } catch { }
             }
         }
 
@@ -2194,7 +2306,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (!flat && profit >= PXStore.TargetFor(a, f) && r.EvalInfo.StartsWith("ready"))
                 {
                     PXStore.Log(r.Account, "target reached with an open position: flattening to lock it in");
-                    try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                    try { FlatAcct(ac); } catch { }
                 }
                 // consistency guard: stop new entries today once today's profit is near the largest day the rule allows
                 double cp = f.EvalConsistencyPct;
@@ -2214,9 +2326,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 bool hasRules = f.WinDaysNeeded > 0 || f.ConsistencyPct > 0 || f.PayoutMin > 0 || f.BufferAbove > 0;
                 if (hasRules)
                 {
-                    bool ok = PXPayout.Check(a, f, eq, out pinfo, out maxReq);
+                    bool ok = PXPayout.Check(a, f, eq, out pinfo, out maxReq, r.DayPnl);
                     r.PayoutInfo = pinfo;
-                    if (ok && !r.PayoutAlerted)
+                    if (ok && !IsFlat(ac)) r.PayoutInfo = "eligible once the open trade closes";
+                    if (ok && !r.PayoutAlerted && IsFlat(ac))
                     {
                         r.PayoutAlerted = true;
                         string warn = (f.RulesVerified ?? "").Contains("UNVERIFIED-PAYOUT") ? " (payout rules unverified: check the firm page first)" : "";
@@ -2239,7 +2352,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 r.HaltedToday = true;
                 PXStore.Log(r.Account, "DAILY LOSS GUARD day P&L=" + (eq - r.DayStart).ToString("F0"));
-                if (r.InTrade) try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                if (r.InTrade) try { FlatAcct(ac); } catch { }
             }
         }
 
@@ -2247,9 +2360,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Daily P&L per trading day for the account's current State, kept in state\<account>.days (date;pnl;state).
         static string DaysPath(PXRuntime r) { return Path.Combine(PXStore.Dir, "state", r.Account + ".days"); }
 
+        // Daily history belongs to one phase and one payout cycle: State + StartBalance (StartBalance moves after each payout).
+        static string DayKey(PXAccount a) { return (a.State ?? "") + "|" + a.StartBalance.ToString("F0", CultureInfo.InvariantCulture); }
+
         void LoadDays(PXRuntime r, PXAccount a)
         {
-            r.DayPnl.Clear(); r.DayPnlState = a.State ?? "";
+            r.DayPnl.Clear(); r.DayPnlState = DayKey(a);
             try
             {
                 if (!File.Exists(DaysPath(r))) return;
@@ -2276,7 +2392,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         void TrackDay(PXRuntime r, PXAccount a, double eq)
         {
-            if (r.DayPnlState != (a.State ?? "")) { r.DayPnl.Clear(); r.DayPnlState = a.State ?? ""; SaveDays(r); }   // new phase: start over
+            if (r.DayPnlState != DayKey(a)) { r.DayPnl.Clear(); r.DayPnlState = DayKey(a); SaveDays(r); }   // new phase or payout cycle: start over
             if (!r.DayStartSet || curDate == DateTime.MinValue) return;
             string k = curDate.ToString("yyyy-MM-dd");
             double v = Math.Round(eq - r.DayStart, 2), old;
@@ -2320,6 +2436,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 r.LastGuard = DateTime.Now;
                 Position p = OpenPosition(ac);
                 if (p == null) { r.GuardTries = 0; continue; }
+                if (r.Halted || FlattenedRecently(r.Account)) continue;   // being closed (KILL, pass, breach, early close...)
                 if (r.InTrade && !r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds < 5) continue;   // our entry is just filling
                 if (HasWorkingStop(ac)) { r.GuardTries = 0; continue; }
                 // our own exits were sent less than 15 s ago: give NinjaTrader time to accept them
@@ -2330,7 +2447,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     r.GuardTries = 0;
                     PXStore.Log(r.Account, "BRACKET GUARD: still no working stop after attaching one, closing the position");
                     PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "A position still had no stop after U7 attached one, so U7 closed it. Check the Orders tab and logs\\" + r.Account + ".log.");
-                    try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+                    try { FlatAcct(ac); } catch { }
                     continue;
                 }
                 r.GuardTries++;
@@ -2386,8 +2503,28 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             r.Halted = true; r.HaltReason = why;
             // flatten any open position, also one the engine did not place or lost track of
-            if (r.InTrade || (inst != null && !IsFlat(ac))) try { ac.Flatten(new List<Instrument> { inst }); } catch { }
+            if (r.InTrade || (inst != null && !IsFlat(ac))) try { FlatAcct(ac); } catch { }
             PXStore.Log(r.Account, "HALT " + why);
+        }
+
+        // Every flatten goes through here so the bracket guard leaves the account alone while it closes.
+        readonly Dictionary<string, DateTime> lastFlatten = new Dictionary<string, DateTime>();
+        void FlatAcct(Account ac)
+        {
+            lastFlatten[ac.Name] = DateTime.Now;
+            ac.Flatten(new List<Instrument> { inst });
+        }
+        bool FlattenedRecently(string name) { DateTime t; return lastFlatten.TryGetValue(name, out t) && (DateTime.Now - t).TotalSeconds < 30; }
+
+        void FlattenOpenTrades(string why)
+        {
+            foreach (KeyValuePair<string, Account> kv in accts)
+            {
+                PXRuntime r;
+                if (!rt.TryGetValue(kv.Key, out r) || (!r.InTrade && IsFlat(kv.Value))) continue;
+                PXStore.Log(kv.Key, "FLATTEN " + why);
+                try { FlatAcct(kv.Value); } catch { }
+            }
         }
 
         void FlattenSession(string name)
@@ -2396,7 +2533,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 PXRuntime r;
                 if (!rt.TryGetValue(kv.Key, out r) || !r.InTrade || r.SessionName != name) continue;
-                try { kv.Value.Flatten(new List<Instrument> { inst }); } catch { }
+                try { FlatAcct(kv.Value); } catch { }
             }
         }
 
@@ -2408,7 +2545,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     PXRuntime r;
                     if (rt.TryGetValue(kv.Key, out r) && (r.InTrade || !IsFlat(kv.Value)))
-                        kv.Value.Flatten(new List<Instrument> { inst });
+                        FlatAcct(kv.Value);
                 }
                 catch { }
             }
@@ -2472,6 +2609,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             // CME Globex equity futures: Sunday 18:00 to Friday 17:00 ET, daily break 17:00-18:00. Holidays are not known here.
             DayOfWeek d = et.DayOfWeek; int hm = et.Hour * 100 + et.Minute;
+            if (PXCal.InClosure(et)) return false;    // holiday closure / early close (Settings: MarketClosures)
             if (d == DayOfWeek.Saturday) return false;
             if (d == DayOfWeek.Sunday) return hm >= 1800;
             if (d == DayOfWeek.Friday) return hm < 1700;
@@ -2531,8 +2669,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     double age = LastBarLocal == DateTime.MinValue ? 9999 : (DateTime.Now - LastBarLocal).TotalMinutes;
                     int hb = PXStore.I("HeartbeatMinutes", 3);
                     if (open && age > hb) add(2, "No new MNQ bar for " + (age > 9000 ? "ever" : age.ToString("F0") + " min") + " while the market is open. Check the data connection (or a holiday).");
-                    else add(0, "Market data: last bar " + (LastBarEt == DateTime.MinValue ? "-" : LastBarEt.ToString("ddd HH:mm") + " ET") + (open ? "" : " (market closed now)"));
+                    else add(0, "Market data: last bar " + (LastBarEt == DateTime.MinValue ? "-" : LastBarEt.ToString("ddd HH:mm") + " ET") + (open ? "" : PXCal.InClosure(et) ? " (holiday closure now)" : " (market closed now)"));
+                    int ec = PXCal.EarlyClose(et);
+                    if (ec > 0 && et.Hour * 10000 + et.Minute * 100 < ec) add(1, "Early close today at " + (ec / 10000) + ":" + ((ec / 100) % 100).ToString("00") + " ET: open trades are closed 5 minutes before.");
                 }
+                if (Running && inst != null && !inst.FullName.Equals(PXStore.S("Instrument", "").Trim(), StringComparison.OrdinalIgnoreCase))
+                    add(1, "Instrument setting is " + PXStore.S("Instrument", "") + " but U7 is running on " + inst.FullName + ": press Stop, then Start, to switch.");
                 string rollTxt; int dr = DaysToRoll(out rollTxt);
                 if (dr == int.MinValue) add(1, "Instrument: " + rollTxt);
                 else if (dr <= 0) add(2, "Contract roll is due: " + rollTxt + ". Change Instrument on the Settings tab.");
@@ -2555,6 +2697,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else if (Running && offline.Count == enabled) add(2, "None of the " + enabled + " enabled accounts is connected.");
                 else if (Running && offline.Count > 0) add(1, offline.Count + " of " + enabled + " accounts not connected: " + string.Join(", ", offline.Take(6).ToArray()) + (offline.Count > 6 ? "..." : ""));
                 else add(0, "Accounts: " + enabled + " enabled, " + connected + " connected, " + halted + " halted, " + inTrade + " in a trade");
+                var other = new List<string>();
+                if (inst != null)
+                    foreach (KeyValuePair<string, Account> kv in accts)
+                        lock (kv.Value.Positions)
+                            foreach (Position p in kv.Value.Positions)
+                                if (p.Instrument != null && p.MarketPosition != MarketPosition.Flat && p.Instrument.FullName != inst.FullName
+                                    && p.Instrument.MasterInstrument != null && p.Instrument.MasterInstrument.Name == inst.MasterInstrument.Name)
+                                    other.Add(kv.Key + " " + p.Instrument.FullName);
+                if (other.Count > 0) add(1, "Open position in another contract (not managed by U7, close it by hand): " + string.Join(", ", other.Take(4).ToArray()));
                 if (ErrorsToday > 0) add(1, ErrorsToday + " order error(s) today. See logs\\<account>.log and the To-Do tab.");
                 add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries, " + HedgeSkipsToday + " hedge-guard skips. Last signal: " + LastSignal);
                 if (IsPractice) add(1, "Strategy = Practice (placeholder for testing the workflow, not an edge). Sim accounts only.");

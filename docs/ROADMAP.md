@@ -1,9 +1,12 @@
 # U7 roadmap: practice month -> strategy -> live
 
+Updated 2026-12-23 for v13.2 (eval consistency rules, bracket guard, holiday calendar). The holiday window
+(Dec 24 early close, Dec 25 and Jan 1 closed) counts toward Phase 1 because those days test the calendar.
+
 ## Phase 1 - Practice month on sim (weeks 1-4)
 Week 1 - setup and first days
-- [ ] v11 compiles, every tab opens, no "System.Windows..." text anywhere.
-- [ ] 25 sim accounts at $25,000, Firm = Lucid Flex 25K (or your real plan), On, Saved. Reopen U7: firms still there.
+- [ ] Latest U7 (v13.2) compiles, every tab opens. Follow docs/VALIDATION.md day by day.
+- [ ] Sim accounts at $25,000 on the plans you will buy (e.g. Lucid Flex 25K, target $1,250), On, Saved. Reopen U7: firms still there.
 - [ ] Goals row for the month filled in; To-Do shows PLAN items each morning.
 - [ ] Test LONG and SHORT on one account: entry, linked stop + target in the Orders tab, trade count unchanged.
 - [ ] First full Practice day: about 25 signals, each on a different account, no account above its trades per day.
