@@ -35,7 +35,8 @@ Week 4 - steady running
 
 ## Phase 2 - Strategy (about 2-4 weeks)
 - [ ] Decide the market set (MNQ only, or add ES / gold / crude for more signals).
-- [ ] I research candidates on your data, staying with JJ's approach: tune on one period, test on another, costs on.
+- [x] I research candidates on your data, staying with JJ's approach: tune on one period, test on another, costs on.
+      Result 2026-12-23: nothing passes yet, see RESEARCH.md. Next: export 2022-2024 MNQ for the deciding test.
 - [ ] Pass bar: profit factor above 1.15 out of sample, enough signals a day for the account count, prop simulation return above 2x per fee dollar.
 - [ ] Pick stop / RR per stage from the research and enter them in Risk & RR.
 - [ ] Run the chosen strategy on the sim accounts for 2 weeks (Strategy = FairValue or the new one). Results within the expected range; edge check line not alarming once 30+ trades exist.

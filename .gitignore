@@ -2,3 +2,5 @@
 *.tmp
 *.exe
 data/
+__pycache__/
+research/phase2/grid_results.csv
