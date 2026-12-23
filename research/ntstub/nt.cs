@@ -15,7 +15,7 @@ namespace NinjaTrader.Cbi {
  public class Order { public string Name; public OrderState OrderState; public double AverageFillPrice; public int Filled; public int Quantity; public Instrument Instrument; public OrderType OrderType; public OrderAction OrderAction; }
  public class Execution { public Order Order; }
  public class ExecutionEventArgs : EventArgs { public Execution Execution; }
- public class OrderEventArgs : EventArgs { public Order Order; public OrderState OrderState; public string Comments; }
+ public class OrderEventArgs : EventArgs { public Order Order; public OrderState OrderState; public int Quantity; public double AverageFillPrice; }
  public class PositionCollection : List<Position> {}
  public class Account { public static List<Account> All=new List<Account>(); public string Name; public ConnectionStatus ConnectionStatus; public PositionCollection Positions=new PositionCollection(); public List<Order> Orders=new List<Order>();
    public double Get(AccountItem i, Currency c){return 0;} public Order CreateOrder(Instrument i, OrderAction a, OrderType t, OrderEntry e, TimeInForce f, int q, double lp, double sp, string oco, string name, DateTime gtd, object x){return null;}
