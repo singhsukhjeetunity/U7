@@ -18,6 +18,8 @@
   log says how many, and the Health panel says whether today is ready.
 - Replay check: `research/noise_replay/run.sh bars.csv` runs the add-on's own Noise area code over the 2025-2026 MNQ
   export and compares with research/phase3/noise_signals.csv: 1,606 of 1,606 signals, same time and side, stops within 0.01 pt.
+  It also trades every signal with the live exit rules (bracket, half-hour trailing exit, 16:00): all 1,606 exit on the
+  same bar with the same points after costs (8,570.37 points in total, as in the research).
 - Stalled accounts fixed: with `MaxRiskPctOfBuffer` 0.5, an account whose buffer fell below twice one contract's risk
   (about $160 with a 40-point stop) skipped every trade forever. New `LastContractPctOfBuffer` (0.9): 1 contract is still
   allowed while its risk is under 90% of the buffer (and inside the daily-loss room), so the account takes a last trade
