@@ -2790,15 +2790,49 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // Contract roll: equity index futures expire the 3rd Friday of Mar/Jun/Sep/Dec; volume moves ~8 days earlier.
         // Returns days until the roll date (negative = past it), or int.MinValue if the Instrument setting can't be read.
+        // Reads a futures contract name in either form NinjaTrader uses: "MNQ 03-27" or "MNQ MAR27" (also "MNQ Mar 27", "MNQ 03-2027").
+        public static bool ParseContract(string name, out string root, out int month, out int year)
+        {
+            root = ""; month = 0; year = 0;
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            string[] parts = name.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) return false;
+            root = parts[0].ToUpperInvariant();
+            string rest = string.Join("", parts.Skip(1).ToArray()).ToUpperInvariant();
+            string[] mons = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
+            string ys;
+            if (rest.Contains("-"))
+            {
+                string[] my = rest.Split('-');
+                if (my.Length != 2 || !int.TryParse(my[0], out month)) return false;
+                ys = my[1];
+            }
+            else
+            {
+                if (rest.Length < 4) return false;
+                month = Array.IndexOf(mons, rest.Substring(0, 3)) + 1;
+                ys = rest.Substring(3);
+            }
+            if (!int.TryParse(ys, out year)) return false;
+            if (year < 100) year += 2000;
+            return month >= 1 && month <= 12 && year > 2000;
+        }
+
+        public static bool SameContract(string a, string b)
+        {
+            string ra, rb; int ma, mb, ya, yb;
+            if (ParseContract(a, out ra, out ma, out ya) && ParseContract(b, out rb, out mb, out yb)) return ra == rb && ma == mb && ya == yb;
+            return string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
         public static int DaysToRoll(out string text)
         {
             text = "";
             try
             {
                 string ins = PXStore.S("Instrument", "").Trim();
-                string[] parts = ins.Split(' ');
-                string[] my = parts[parts.Length - 1].Split('-');
-                int mo = int.Parse(my[0], CultureInfo.InvariantCulture), yr = 2000 + int.Parse(my[1], CultureInfo.InvariantCulture);
+                string root; int mo, yr;
+                if (!ParseContract(ins, out root, out mo, out yr)) throw new FormatException();
                 DateTime first = new DateTime(yr, mo, 1);
                 int add = ((int)DayOfWeek.Friday - (int)first.DayOfWeek + 7) % 7;
                 DateTime expiry = first.AddDays(add + 14);
@@ -2807,7 +2841,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 text = ins + " rolls about " + roll.ToString("MMM d") + " (expires " + expiry.ToString("MMM d") + ")";
                 return days;
             }
-            catch { text = "can't read Instrument setting"; return int.MinValue; }
+            catch { text = "can't read the Instrument setting \"" + PXStore.S("Instrument", "") + "\" (use e.g. MNQ 03-27 or MNQ MAR27)"; return int.MinValue; }
         }
 
         void RollCheck(bool addTodo)
@@ -2839,7 +2873,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     int ec = PXCal.EarlyClose(et);
                     if (ec > 0 && et.Hour * 10000 + et.Minute * 100 < ec) add(1, "Early close today at " + (ec / 10000) + ":" + ((ec / 100) % 100).ToString("00") + " ET: open trades are closed 5 minutes before.");
                 }
-                if (Running && inst != null && !inst.FullName.Equals(PXStore.S("Instrument", "").Trim(), StringComparison.OrdinalIgnoreCase))
+                if (Running && inst != null && !SameContract(inst.FullName, PXStore.S("Instrument", "")))
                     add(1, "Instrument setting is " + PXStore.S("Instrument", "") + " but U7 is running on " + inst.FullName + ": press Stop, then Start, to switch.");
                 string rollTxt; int dr = DaysToRoll(out rollTxt);
                 if (dr == int.MinValue) add(1, "Instrument: " + rollTxt);
