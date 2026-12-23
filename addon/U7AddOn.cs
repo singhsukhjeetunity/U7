@@ -1600,6 +1600,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string Account;
         public double Peak, DayStart, Equity, Floor, RealizedAtEntry, EntryPrice, PlannedRisk, ExpR;
         public bool DayStartSet, Halted, HaltedToday, InTrade, ExitsPlaced, Offline;
+        public int FlatChecks;          // v13.5: Tick checks in a row that saw the account flat while U7 thought it was in a trade
         public int TradesToday, Dir, Qty;
         public string SessionName = "";
         public Dictionary<string, int> TradesBySession = new Dictionary<string, int>();
@@ -2361,8 +2362,20 @@ namespace NinjaTrader.NinjaScript.AddOns
                     foreach (PXRuntime r in rt.Values)
                     {
                         Account ac;
+                        if (r.InTrade && accts.TryGetValue(r.Account, out ac) && !IsFlat(ac)) r.FlatChecks = 0;
+                        // v13.5: only after two checks in a row (3 s apart) see it flat and no U7 stop/target is still working
+                        // (or 5 checks if one still is), so a missed or late position update cannot end a live trade
                         if (r.InTrade && r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds > 10 && accts.TryGetValue(r.Account, out ac) && IsFlat(ac))
-                            CloseTrade(ac, r);
+                        {
+                            r.FlatChecks++;
+                            bool exitWorking = HasWorkingExit(ac);
+                            if (r.FlatChecks >= 5 || (r.FlatChecks >= 2 && !exitWorking))
+                            {
+                                PXStore.Log(r.Account, "seen flat on " + r.FlatChecks + " checks" + (exitWorking ? " (a U7 stop/target is still working)" : "") + ": trade closed. Orders: " + OrdersText(ac));
+                                r.FlatChecks = 0;
+                                CloseTrade(ac, r);
+                            }
+                        }
                         // entry filled but the fill event was missed: put the stop and target on now
                         else if (r.InTrade && !r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds > 5 && accts.TryGetValue(r.Account, out ac) && !IsFlat(ac))
                         {
@@ -2393,7 +2406,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             lock (ac.Positions)
             {
                 foreach (Position p in ac.Positions)
-                    if (p.Instrument != null && p.Instrument.FullName == inst.FullName && p.MarketPosition != MarketPosition.Flat) return p;
+                    if (Ours(p.Instrument) && p.MarketPosition != MarketPosition.Flat) return p;
             }
             return null;
         }
@@ -2403,9 +2416,33 @@ namespace NinjaTrader.NinjaScript.AddOns
             lock (ac.Positions)
             {
                 foreach (Position p in ac.Positions)
-                    if (p.Instrument != null && p.Instrument.FullName == inst.FullName && p.MarketPosition != MarketPosition.Flat) return false;
+                    if (Ours(p.Instrument) && p.MarketPosition != MarketPosition.Flat) return false;
             }
             return true;
+        }
+
+        // v13.5: the traded contract, by contract rather than by name text: NinjaTrader can show the same contract as
+        // "MNQ MAR27" or "MNQ 03-27", and an exact name match can miss open positions (U7 then thinks the trade is closed).
+        bool Ours(Instrument i)
+        {
+            if (i == null || inst == null) return false;
+            if (i == inst || i.FullName == inst.FullName) return true;
+            return i.MasterInstrument != null && i.MasterInstrument.Name == inst.MasterInstrument.Name && SameContract(i.FullName, inst.FullName);
+        }
+
+        // a U7 stop or target on the traded contract that is still working
+        bool HasWorkingExit(Account ac)
+        {
+            lock (ac.Orders)
+            {
+                foreach (Order o in ac.Orders)
+                {
+                    if (!Ours(o.Instrument) || (o.Name != "PB-stop" && o.Name != "PB-tgt")) continue;
+                    if (o.OrderState != OrderState.Filled && o.OrderState != OrderState.Cancelled && o.OrderState != OrderState.Rejected
+                        && o.OrderState != OrderState.CancelPending && o.OrderState != OrderState.CancelSubmitted && o.OrderState != OrderState.Unknown) return true;
+                }
+            }
+            return false;
         }
 
         void CheckAccounts()
@@ -2604,7 +2641,23 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (p == null) { r.GuardTries = 0; continue; }
                 if (r.Halted || FlattenedRecently(r.Account)) continue;   // being closed (KILL, pass, breach, early close...)
                 if (r.InTrade && !r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds < 5) continue;   // our entry is just filling
-                if (HasWorkingStop(ac)) { r.GuardTries = 0; continue; }
+                if (HasWorkingStop(ac))
+                {
+                    r.GuardTries = 0;
+                    // v13.5: an open position with a stop that U7 is not tracking (it lost the trade): take it back as it is,
+                    // with no new bracket, so it shows IN TRADE and is closed at PracticeFlatten like any adopted trade
+                    if (!r.InTrade)
+                    {
+                        r.InTrade = true; r.ExitsPlaced = true; r.FlatChecks = 0;
+                        r.Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = p.Quantity; r.EntryPrice = p.AveragePrice;
+                        r.EntryTime = DateTime.Now; r.ExitsSentAt = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted";
+                        r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
+                        PXStore.Log(r.Account, "TAKEN BACK: open " + p.MarketPosition + " " + p.Quantity + " " + p.Instrument.FullName + " @" + p.AveragePrice +
+                            " with its own stop, U7 was not tracking it. No new orders. Orders: " + OrdersText(ac));
+                        PXStore.AddAction(2, "CHECK ACCOUNT", r.Account, "", "U7 found an open position with a stop that it was not tracking and took it back (no new orders). It is closed at the practice flatten time like other adopted trades. Its earlier trade-log row may show it closed too early.");
+                    }
+                    continue;
+                }
                 // our own exits were sent less than 15 s ago: give NinjaTrader time to accept them
                 if (r.ExitsPlaced && (DateTime.Now - r.ExitsSentAt).TotalSeconds < 15) continue;
                 if (r.GuardTries >= 1)
@@ -2643,7 +2696,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             lock (ac.Orders)
             {
                 foreach (Order o in ac.Orders)
-                    if (o.Instrument != null && o.Instrument.FullName == inst.FullName)
+                    if (Ours(o.Instrument))
                         sb.Append(o.Name + "/" + o.OrderType + "/" + o.OrderState + "; ");
             }
             return sb.Length == 0 ? "none" : sb.ToString();
@@ -2655,7 +2708,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (Order o in ac.Orders)
                 {
-                    if (o.Instrument == null || o.Instrument.FullName != inst.FullName) continue;
+                    if (!Ours(o.Instrument)) continue;
                     if (o.OrderType != OrderType.StopMarket && o.OrderType != OrderType.StopLimit && o.Name != "PB-stop") continue;
                     // anything not finished counts (Initialized, Submitted, Accepted, TriggerPending, Working, Change*, PartFilled)
                     if (o.OrderState != OrderState.Filled && o.OrderState != OrderState.Cancelled && o.OrderState != OrderState.Rejected
@@ -2678,7 +2731,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         void FlatAcct(Account ac)
         {
             lastFlatten[ac.Name] = DateTime.Now;
-            ac.Flatten(new List<Instrument> { inst });
+            var list = new List<Instrument> { inst };
+            lock (ac.Positions)
+                foreach (Position p in ac.Positions)
+                    if (p.Instrument != null && p.Instrument != inst && Ours(p.Instrument) && !list.Contains(p.Instrument)) list.Add(p.Instrument);
+            ac.Flatten(list);
         }
         bool FlattenedRecently(string name) { DateTime t; return lastFlatten.TryGetValue(name, out t) && (DateTime.Now - t).TotalSeconds < 30; }
 
@@ -2918,9 +2975,17 @@ namespace NinjaTrader.NinjaScript.AddOns
                     foreach (KeyValuePair<string, Account> kv in accts)
                         lock (kv.Value.Positions)
                             foreach (Position p in kv.Value.Positions)
-                                if (p.Instrument != null && p.MarketPosition != MarketPosition.Flat && p.Instrument.FullName != inst.FullName
+                                if (p.Instrument != null && p.MarketPosition != MarketPosition.Flat && !Ours(p.Instrument)
                                     && p.Instrument.MasterInstrument != null && p.Instrument.MasterInstrument.Name == inst.MasterInstrument.Name)
                                     other.Add(kv.Key + " " + p.Instrument.FullName);
+                var lost = new List<string>();
+                if (inst != null)
+                    foreach (KeyValuePair<string, Account> kv in accts)
+                    {
+                        PXRuntime lr;
+                        if (rt.TryGetValue(kv.Key, out lr) && !lr.InTrade && !lr.Halted && OpenPosition(kv.Value) != null) lost.Add(kv.Key);
+                    }
+                if (lost.Count > 0) add(1, "NinjaTrader shows an open position U7 is not tracking: " + string.Join(", ", lost.Take(6).ToArray()) + " (the bracket guard takes it back within a few seconds; if this stays, check the account log)");
                 if (other.Count > 0) add(1, "Open position in another contract (not managed by U7, close it by hand): " + string.Join(", ", other.Take(4).ToArray()));
                 if (ErrorsToday > 0) add(1, ErrorsToday + " order error(s) today. See logs\\<account>.log and the To-Do tab.");
                 add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries, " + HedgeSkipsToday + " hedge-guard skips. Last signal: " + LastSignal);

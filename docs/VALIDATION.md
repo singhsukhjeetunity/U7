@@ -64,6 +64,12 @@ line matches the Risk & RR row. Clear Force stage afterwards.
 - [ ] Contract roll (Mar 11): health turns orange about 5 days before. Change Instrument to MNQ 06-27, Save & apply:
       health says "press Stop, then Start". After Start, any position left in the old contract is listed as not managed.
 
+## Open trades stay tracked (v13.5)
+- [ ] After installing with trades open: within a few seconds each shows IN TRADE, its log says `TAKEN BACK`, and the
+      Orders tab still shows exactly one stop and one target (no second bracket).
+- [ ] Every live trade shows IN TRADE until its stop or target fills; the log then shows `CLOSED` at that time, not 10 s after the fill.
+- [ ] Practice trades and taken-back trades are closed at 15:55.
+
 ## Other
 - [ ] Ledger: add an Eval fee and a Payout with the form; totals update; reopen U7 and both rows are still there.
 - [ ] Reset history with the bot running: refused. Stopped: warning, then type RESET. Accounts/firms kept, history empty, backup folder made.

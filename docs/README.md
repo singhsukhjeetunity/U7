@@ -18,6 +18,16 @@
 - Sim check: two Sim accounts on the same firm, Test LONG on one, then Test SHORT on the other: the second must say
   "No trade" and its log must show `SKIP hedge guard`. Logic tests: `research/ntstub/hedge/` (21 scenarios).
 
+## v13.5 (2026-12-23) - accounts showing "ready" while a trade is still open
+- Positions and orders are matched by contract, not by name text, so "MNQ MAR27" and "MNQ 03-27" are the same contract
+  (an exact name match could miss an open position, and U7 then took the trade as closed after 10 seconds).
+- A trade is only taken as closed after two checks in a row (3 s apart) see the account flat with no U7 stop or target
+  still working (five checks if one still is). The log line says what was seen.
+- An open position with a stop on a "ready" account is taken back as it is, with no new orders: it shows IN TRADE and is
+  closed at PracticeFlatten (15:55) like other adopted trades. Log: `TAKEN BACK`, plus a To-Do item.
+- Health warns when NinjaTrader shows an open position that U7 is not tracking.
+- Trades that day may show in the trade log as closed early with P&L 0; leave them out when judging results.
+
 ## v13.4 (2026-12-23) - edge check
 - ExpectedWinRate is now "auto" (old built-in 0.52 is switched over): the expected win rate comes from each trade's
   RR and ExpectedEdgeR (default +0.10R), e.g. 31% at RR 2.5. With 0.52 the edge check expected about +0.82R a trade
