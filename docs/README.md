@@ -1,5 +1,28 @@
 # U7 add-on v13.1 - install and use (formerly PropBot)
 
+## v14 (branch claude/noise-area, not on main yet) - Noise area signal source
+- New signal source from docs/STRATEGY.md section 2 (branch claude/project-thread-526t4j). Turn it on with
+  Settings > Strategy = `NoiseArea` (Noise area only) or `FairValue+NoiseArea` (both). Practice and FairValue work as before.
+- Every half hour from 10:00 to 15:30 New York time it compares the bar's close with the "noise area" around today's
+  9:30 open / yesterday's 16:00 close (average move at that time of day over the last 14 sessions) and with VWAP from 9:30.
+  Outside the area and on the VWAP side = signal. Each signal goes to ONE account (same priority order as FairValue).
+- Its own stop and target: stop = `NoiseStopK` (0.15) x the 14-day average 9:30-16:00 range, target = `NoiseRR` (2.5) x stop.
+  The account's Risk & RR row still decides the dollars at risk, so the size follows the stage as usual.
+- Exits: stop / target bracket as usual; at each later half hour a long is closed if the close is back below
+  max(band top, VWAP) (short: above min(band bottom, VWAP)); everything still open is closed at 16:00.
+  No trades on half days or when fewer than 8 of the last 14 sessions are complete.
+- Accounts that trade the NY session (the default) also take Noise area signals; add `NOISE` to an account's Sessions to
+  allow it alone. Trade log strategy name: `NoiseArea`.
+- With Noise area on, U7 loads 40 days of 1-minute history at Start (about 25 are needed) and writes every signal it
+  finds in that history to `Documents\NinjaTrader 8\U7\noise_replay.csv` (time, side, stop, close, VWAP, band). The
+  log says how many, and the Health panel says whether today is ready.
+- Replay check: `research/noise_replay/run.sh bars.csv` runs the add-on's own Noise area code over the 2025-2026 MNQ
+  export and compares with research/phase3/noise_signals.csv: 1,606 of 1,606 signals, same time and side, stops within 0.01 pt.
+- Stalled accounts fixed: with `MaxRiskPctOfBuffer` 0.5, an account whose buffer fell below twice one contract's risk
+  (about $160 with a 40-point stop) skipped every trade forever. New `LastContractPctOfBuffer` (0.9): 1 contract is still
+  allowed while its risk is under 90% of the buffer (and inside the daily-loss room), so the account takes a last trade
+  and either recovers or breaches. Set it to 0.5 for the old behaviour.
+
 ## What changed in v13.1 (hedge guard)
 - Firms ban holding long on one of your accounts and short on another at the same time (checked 2026-12-22 on
   Lucid, MyFundedFutures, FundedNext Futures and TradeDay help pages; Lucid also bans it across different firms

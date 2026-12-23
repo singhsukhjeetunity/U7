@@ -27,9 +27,9 @@ namespace NinjaTrader.Data {
  public class TradingHours {}
  public enum BarsPeriodType { Minute }
  public class BarsPeriod { public BarsPeriodType BarsPeriodType; public int Value; }
- public class Bars { public int Count; public DateTime GetTime(int i){return DateTime.Now;} public double GetOpen(int i){return 0;} public double GetHigh(int i){return 0;} public double GetLow(int i){return 0;} public double GetClose(int i){return 0;} }
+ public class Bars { public int Count; public DateTime GetTime(int i){return DateTime.Now;} public double GetOpen(int i){return 0;} public double GetHigh(int i){return 0;} public double GetLow(int i){return 0;} public double GetClose(int i){return 0;} public long GetVolume(int i){return 0;} }
  public class BarsUpdateEventArgs : EventArgs {}
- public class BarsRequest : IDisposable { public BarsRequest(NinjaTrader.Cbi.Instrument i, int n){} public BarsPeriod BarsPeriod; public TradingHours TradingHours; public Bars Bars;
+ public class BarsRequest : IDisposable { public BarsRequest(NinjaTrader.Cbi.Instrument i, int n){} public BarsRequest(NinjaTrader.Cbi.Instrument i, DateTime from, DateTime to){} public BarsPeriod BarsPeriod; public TradingHours TradingHours; public Bars Bars;
    public event EventHandler<BarsUpdateEventArgs> Update; public void Request(Action<BarsRequest, NinjaTrader.Cbi.ErrorCode, string> cb){} public void Dispose(){} }
 }
 namespace NinjaTrader.NinjaScript { public class Dummy{} }

@@ -372,7 +372,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         static readonly string[][] DefaultSettings = new string[][]
         {
             new[] { "Instrument", "MNQ 03-27" },       // update at each contract roll (the status light warns you before the roll)
-            new[] { "Strategy", "Practice" },          // Practice = placeholder signals every PracticeEveryMin minutes | FairValue = JJ-style setup
+            new[] { "Strategy", "Practice" },          // Practice = placeholder signals every PracticeEveryMin minutes | FairValue = JJ-style setup | NoiseArea | FairValue+NoiseArea
+            new[] { "NoiseStopK", "0.15" },            // Noise area: stop = this x the 14-day average 9:30-16:00 range (docs/STRATEGY.md)
+            new[] { "NoiseRR", "2.5" },                // Noise area: target = this x stop
             new[] { "PracticeEveryMin", "15" },        // Practice: one signal every N minutes inside the window (15 -> ~25 a day)
             new[] { "PracticeStart", "093500" },       // Practice window, New York time HHmmss
             new[] { "PracticeEnd", "155000" },
@@ -383,6 +385,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "LowBufferPct", "0.35" },          // buffer < 35% of max drawdown -> *_LOW_BUFFER stage
             new[] { "MaxRiskPctOfBuffer", "0.5" },     // hard cap: never risk more than this share of the buffer on one trade
             new[] { "RaiseToWinDayMin", "true" },
+            new[] { "LastContractPctOfBuffer", "0.9" }, // v14: with MinOneContract, 1 contract is still allowed while its risk is under this share of the buffer (was MaxRiskPctOfBuffer, which stalled accounts below 2x one contract's risk)
             new[] { "MinOneContract", "true" },        // if the rule's risk is below 1 contract but 1 contract fits under the hard cap, trade 1 (stops low-buffer accounts stalling forever)      // funded: raise size so a win counts as a winning day, if it stays under the hard cap
             new[] { "HeartbeatMinutes", "3" },
             // CME equity futures holiday closures and early closes, New York time "start>end" (Globex, from CME's holiday calendar
@@ -823,7 +826,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         static readonly Dictionary<string, string[]> Meta = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
             { "Instrument", new[] { "1 Market", "Contract to trade, e.g. MNQ 03-27. Change it at each roll (the status light warns you)." } },
-            { "Strategy", new[] { "2 Strategy", "Practice = placeholder signals for testing | FairValue = JJ-style setup." } },
+            { "Strategy", new[] { "2 Strategy", "Practice = placeholder signals for testing | FairValue = JJ-style setup | NoiseArea = noise-area breakout every half hour 10:00-15:30 | FairValue+NoiseArea = both." } },
+            { "NoiseStopK", new[] { "2 Strategy", "NoiseArea: stop = this x the 14-day average 9:30-16:00 range (0.15 tested)." } },
+            { "NoiseRR", new[] { "2 Strategy", "NoiseArea: target = this x stop (2.5 tested). NoiseArea always uses its own stop and RR; the stage row still sets the risk $." } },
             { "TradeMode", new[] { "2 Strategy", "Overlap = each signal to one account, trades may overlap | Sequential = one trade at a time | Parallel = one signal to several accounts." } },
             { "PracticeEveryMin", new[] { "2 Strategy", "Practice: one signal every N minutes (15 = about 25 a day)." } },
             { "PracticeStart", new[] { "2 Strategy", "Practice: first signal time, New York HHmmss." } },
@@ -843,6 +848,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "LowBufferPct", new[] { "3 Risk stages", "Buffer below this share of max drawdown = LOW_BUFFER stage." } },
             { "MaxRiskPctOfBuffer", new[] { "4 Safety", "Never risk more than this share of the buffer on one trade." } },
             { "MinOneContract", new[] { "4 Safety", "Trade 1 contract when the rule's risk is below one contract but it still fits under the caps." } },
+            { "LastContractPctOfBuffer", new[] { "4 Safety", "With MinOneContract: 1 contract is allowed while its risk is under this share of the buffer, so a low account takes a last trade instead of sitting stuck. Set it equal to MaxRiskPctOfBuffer for the old behaviour." } },
             { "RaiseToWinDayMin", new[] { "4 Safety", "Funded: size up so a win counts as a winning day, if it fits under the caps." } },
             { "MaxTotalContracts", new[] { "4 Safety", "Cap on open contracts across all accounts (0 = off)." } },
             { "HedgeGuard", new[] { "4 Safety", "Firm = skip an entry that is opposite to a position or working entry in the same product group on another account at the same company. All = at any firm. Off = no check." } },
@@ -1248,6 +1254,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // The full decision for one account: stage -> rule -> stop, RR, risk $, size. Used by the engine and by Preview.
         public static PXPlan Plan(PXAccount a, PXFirm f, double eq, double floor, double dayStart, double pv, double strategyStopPts)
+        { return Plan(a, f, eq, floor, dayStart, pv, strategyStopPts, 0); }
+
+        // forceRr > 0: the strategy sets its own stop (strategyStopPts) and RR (Noise area); the stage row still sets the risk $.
+        public static PXPlan Plan(PXAccount a, PXFirm f, double eq, double floor, double dayStart, double pv, double strategyStopPts, double forceRr)
         {
             var p = new PXPlan { PointValue = pv };
             double remaining;
@@ -1260,7 +1270,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             p.Rule = r.Stage + " " + r.SizeK + "K";
             p.StopPts = (PXStore.B("UseStrategyStop", false) && strategyStopPts > 0) ? strategyStopPts : r.StopPts;
             p.Rr = r.Rr;
-            p.TgtPts = p.StopPts * r.Rr;
+            if (forceRr > 0 && strategyStopPts > 0) { p.StopPts = strategyStopPts; p.Rr = forceRr; }
+            p.TgtPts = p.StopPts * p.Rr;
             if (p.StopPts <= 0 || pv <= 0) { p.Note = "stop must be > 0"; return p; }
             if (p.Buffer <= 0) { p.Note = "no buffer left"; return p; }
 
@@ -1275,8 +1286,14 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             double perContract = p.StopPts * pv;
             int qty = (int)Math.Floor(risk / perContract);
+            // last-contract room: the old check (perContract <= hard = 50% of buffer) left an account stuck for good once its buffer
+            // fell below 2x one contract's risk. Allow 1 contract up to LastContractPctOfBuffer, still inside the daily-loss room.
+            double lastRoom = p.Buffer * Math.Max(PXStore.D("MaxRiskPctOfBuffer", 0.5), PXStore.D("LastContractPctOfBuffer", 0.9));
+            if (f != null && f.DailyLossLimit > 0) lastRoom = Math.Min(lastRoom, (f.DailyLossLimit - Math.Max(0, dayStart - eq)) * 0.9);
             if (qty < 1 && PXStore.B("MinOneContract", true) && perContract <= hard)
             { qty = 1; p.Note = "1 contract minimum (rule risk $" + risk.ToString("F0") + " was below one contract)"; }
+            else if (qty < 1 && PXStore.B("MinOneContract", true) && perContract <= lastRoom)
+            { qty = 1; p.Note = "last contract: 1 contract risks $" + perContract.ToString("F0") + " of $" + p.Buffer.ToString("F0") + " buffer"; }
             if (r.MaxQty > 0) qty = Math.Min(qty, r.MaxQty);
             if (f != null && f.MaxContracts > 0) qty = Math.Min(qty, f.MaxContracts);
             if (f != null && "Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase))
@@ -1408,6 +1425,136 @@ namespace NinjaTrader.NinjaScript.AddOns
 
     #region Engine
     // Market holiday calendar (CME Globex equity index futures). Times are New York time.
+    #region Noise area
+    // =================================================================================
+    // NOISE AREA (second signal source, docs/STRATEGY.md section 2). Zarattini, Aziz & Barbon (2024) "Beat the Market",
+    // one account per signal. Pure logic: it is fed 1-minute bars (New York bar-END time) and says what to do.
+    // Every half hour T = 10:00 ... 15:30 (entries until 15:30):
+    //   move(T)  = mean over the last 14 sessions of |close at T / 9:30 open - 1|  (half days left out, need 8)
+    //   range    = mean over the last 14 sessions of the 9:30-16:00 high - low      (same rule)
+    //   top      = max(today's 9:30 open, yesterday's 16:00 close) x (1 + move(T)); bottom = min(...) x (1 - move(T))
+    //   LONG when the T bar closes above top and VWAP; SHORT when below bottom and VWAP. Stop 0.15 x range, target 2.5 x stop.
+    //   Exit a long at a later T if the bar closes below max(top, VWAP) (short: above min(bottom, VWAP)); close all at 16:00.
+    // =================================================================================
+    public class PXNoiseSignal
+    {
+        public DateTime Time;        // bar-end time (New York) of the signal bar
+        public int Dir;              // +1 long, -1 short
+        public double StopPts, Close, Vwap, Top, Bottom;
+    }
+
+    public class PXNoise
+    {
+        class Day
+        {
+            public DateTime Date; public string Contract = "";
+            public bool Short = true; public double Range = double.NaN, Close = double.NaN;
+            public double[] Move = new double[12];
+        }
+
+        public const int Grid0 = 600, GridStep = 30, GridN = 12;     // 10:00 ... 15:30 (minutes after midnight, bar-end)
+        public int Lookback = 14, MinDays = 8;
+        public double StopK = 0.15;
+        public int LastEntry = 930;                                  // last entry at 15:30
+
+        readonly List<Day> days = new List<Day>();
+        DateTime curDate = DateTime.MinValue;
+        string curContract = "";
+        double open = double.NaN, hi = double.MinValue, lo = double.MaxValue, pv = 0, vol = 0;
+        bool has571, has960;
+        readonly double[] closeAt = new double[1441];
+        readonly bool[] barAt = new bool[1441];
+        // today's bands, set at the first bar after 9:30 once the open is known
+        public double[] Top = new double[GridN], Bottom = new double[GridN];
+        public double TodayRange = double.NaN;
+        public bool TodayOk;                 // enough history and not a half day
+        public double Vwap = double.NaN;
+        public Func<DateTime, bool> IsHalfDay = d => false;   // half days: no trading (from the holiday calendar)
+
+        static int Min(DateTime et) { return et.Hour * 60 + et.Minute; }
+        public static DateTime TradingDate(DateTime et) { return et.Hour >= 18 ? et.Date.AddDays(1) : et.Date; }
+
+        double Px(int m)
+        {
+            for (int q = m; q >= m - 5 && q >= 0; q--) if (barAt[q]) return closeAt[q];
+            return double.NaN;
+        }
+
+        void FinishDay()
+        {
+            if (curDate == DateTime.MinValue) return;
+            var d = new Day { Date = curDate, Contract = curContract };
+            d.Short = !(has571 && has960);
+            d.Close = Px(960);
+            for (int n = 0; n < GridN; n++) d.Move[n] = d.Short ? double.NaN : Math.Abs(Px(Grid0 + n * GridStep) / open - 1);
+            d.Range = d.Short ? double.NaN : hi - lo;
+            days.Add(d);
+            if (days.Count > 60) days.RemoveAt(0);
+        }
+
+        void StartDay(DateTime date, string contract)
+        {
+            curDate = date; curContract = contract;
+            open = double.NaN; hi = double.MinValue; lo = double.MaxValue; pv = 0; vol = 0; has571 = has960 = false;
+            Vwap = double.NaN; TodayOk = false; TodayRange = double.NaN;
+            for (int i = 0; i < 1441; i++) { barAt[i] = false; closeAt[i] = 0; }
+            for (int n = 0; n < GridN; n++) { Top[n] = double.NaN; Bottom[n] = double.NaN; }
+        }
+
+        // mean of the last Lookback values (NaN = left out), at least MinDays valid, else NaN
+        double Mean(Func<Day, double> get)
+        {
+            double s = 0; int c = 0;
+            for (int i = Math.Max(0, days.Count - Lookback); i < days.Count; i++) { double v = get(days[i]); if (!double.IsNaN(v)) { s += v; c++; } }
+            return c >= MinDays ? s / c : double.NaN;
+        }
+
+        void SetBands()
+        {
+            Day prev = days.Count > 0 ? days[days.Count - 1] : null;
+            double prevC = prev != null && prev.Contract == curContract ? prev.Close : double.NaN;   // no prior close across a roll
+            double refHi = double.IsNaN(prevC) ? open : Math.Max(open, prevC), refLo = double.IsNaN(prevC) ? open : Math.Min(open, prevC);
+            TodayRange = Mean(d => d.Range);
+            bool any = false;
+            for (int n = 0; n < GridN; n++)
+            {
+                int nn = n;
+                double mv = Mean(d => d.Move[nn]);
+                Top[n] = refHi * (1 + mv); Bottom[n] = refLo * (1 - mv);
+                if (!double.IsNaN(mv)) any = true;
+            }
+            TodayOk = any && !double.IsNaN(TodayRange) && !IsHalfDay(curDate);
+        }
+
+        // Feed one 1-minute bar. Returns a signal if this bar is a half-hour bar outside the noise area.
+        // exitLong / exitShort: at a half-hour bar, open noise trades in that direction should be closed.
+        public PXNoiseSignal OnBar(DateTime etEnd, string contract, double o, double h, double l, double c, double v, out bool exitLong, out bool exitShort)
+        {
+            exitLong = exitShort = false;
+            DateTime td = TradingDate(etEnd);
+            if (td != curDate) { FinishDay(); StartDay(td, contract); }
+            int m = Min(etEnd);
+            if (etEnd.Hour >= 18) return null;                      // evening part of the trading day: nothing to do
+            barAt[m] = true; closeAt[m] = c;
+            if (m < 571 || m > 960) return null;
+            if (m == 571) { open = o; has571 = true; SetBands(); }
+            if (m == 960) has960 = true;
+            if (h > hi) hi = h; if (l < lo) lo = l;
+            pv += (h + l + c) / 3 * v; vol += v;
+            Vwap = vol > 0 ? pv / vol : double.NaN;
+            if (!has571 || m < Grid0 || m > Grid0 + (GridN - 1) * GridStep || (m - Grid0) % GridStep != 0) return null;
+            int n = (m - Grid0) / GridStep;
+            if (!TodayOk || double.IsNaN(Top[n])) return null;
+            exitLong = c < Math.Max(Top[n], Vwap);
+            exitShort = c > Math.Min(Bottom[n], Vwap);
+            if (m > LastEntry) return null;
+            int dir = c > Math.Max(Top[n], Vwap) ? 1 : c < Math.Min(Bottom[n], Vwap) ? -1 : 0;
+            if (dir == 0) return null;
+            return new PXNoiseSignal { Time = etEnd, Dir = dir, StopPts = StopK * TodayRange, Close = c, Vwap = Vwap, Top = Top[n], Bottom = Bottom[n] };
+        }
+    }
+    #endregion
+
     public static class PXCal
     {
         public const string DefaultClosures =
@@ -1657,6 +1804,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string LastSignal = "none yet";
         DateTime planDate = DateTime.MinValue;
         static readonly PXSession practiceSess = new PXSession { Name = "PRACTICE", Enabled = true, FairBarTime = 0, EndTime = 235959, ReversionMinutes = 0 };
+        PXNoise noise;
+        StreamWriter noiseReplay;
+        int noiseSeen;
+        public static bool NoiseOn { get { return PXStore.S("Strategy", "Practice").IndexOf("Noise", StringComparison.OrdinalIgnoreCase) >= 0; } }
+        public static bool FairValueOn { get { string x = PXStore.S("Strategy", "Practice"); return x.IndexOf("FairValue", StringComparison.OrdinalIgnoreCase) >= 0 || !(NoiseOn || IsPractice); } }
+        static readonly PXSession noiseSess = new PXSession { Name = "NOISE", Enabled = true, FairBarTime = 93000, EndTime = 160000, ReversionMinutes = 0 };
+        public string NoiseStatus = "";
         public static bool IsPractice { get { return "Practice".Equals(PXStore.S("Strategy", "Practice").Trim(), StringComparison.OrdinalIgnoreCase); } }
 
         static string AccountSig(PXAccount a)
@@ -1682,7 +1836,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 foreach (PXAccount a in rows) AddRuntime(a);
                 SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0; LastSignal = "none yet";
 
-                req = new BarsRequest(inst, 400);
+                // Noise area needs 14 valid sessions of history (about 25 calendar days); FairValue / Practice need only a few hours
+                noise = null; noiseSeen = 0; NoiseStatus = "";
+                if (NoiseOn && !IsPractice)
+                {
+                    noise = new PXNoise { StopK = PXStore.D("NoiseStopK", 0.15) };
+                    noise.IsHalfDay = d => PXCal.EarlyClose(d) > 0 || PXCal.InClosure(d.AddHours(12));
+                    try { noiseReplay = new StreamWriter(Path.Combine(PXStore.Dir, "noise_replay.csv"), false); noiseReplay.WriteLine("signal_bar_et,side,stop_points,signal_close,vwap,top,bottom"); } catch { noiseReplay = null; }
+                    req = new BarsRequest(inst, DateTime.Now.AddDays(-40), DateTime.Now);
+                }
+                else req = new BarsRequest(inst, 400);
                 req.BarsPeriod = new BarsPeriod { BarsPeriodType = BarsPeriodType.Minute, Value = 1 };
                 req.TradingHours = inst.MasterInstrument.TradingHours;
                 req.Update += OnUpdate;
@@ -1700,6 +1863,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (req == null) return;
                 Bars b = r.Bars;
                 for (int i = 0; i <= b.Count - 2; i++) ProcessBar(b, i, false);
+                if (noiseReplay != null) { try { noiseReplay.Close(); } catch { } noiseReplay = null; }
+                if (noise != null) PXStore.Log("engine", "NOISE history: " + noiseSeen + " signals replayed from " + (b.Count > 0 ? ToEt(b.GetTime(0)).ToString("yyyy-MM-dd") : "-") + " -> noise_replay.csv; today " + (noise.TodayOk ? "ready" : "not ready (needs 8 full sessions, no half day)"));
                 lastProcessed = b.Count - 2;
                 if (b.Count > 1) { LastBarLocal = DateTime.Now; LastBarEt = ToEt(b.GetTime(b.Count - 2)); }
                 foreach (PXRuntime x in rt.Values) RestoreState(x);
@@ -1899,6 +2064,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             // Practice / test trades are closed at PracticeFlatten (day session only, so a test trade placed in the evening is not closed at once)
             if (live && t >= PXStore.I("PracticeFlatten", 155500) && t < 180000) { FlattenSession("PRACTICE"); FlattenSession("ADOPTED"); }
             if (IsPractice) { if (live) Practice(b, i, et, t); return; }
+            if (noise != null) Noise(b, i, et, t, live);
+            if (!FairValueOn) return;
 
             foreach (PXSession s in sessions)
             {
@@ -1934,6 +2101,50 @@ namespace NinjaTrader.NinjaScript.AddOns
                     else LastSignal += " (no account took it)";
                 }
             }
+        }
+
+        // =================================================================================
+        // NOISE AREA source (docs/STRATEGY.md section 2): every bar feeds PXNoise; at each half hour it may give a signal
+        // (one account takes it, own stop and RR) and closes NOISE trades whose side has fallen back inside the noise area.
+        // =================================================================================
+        void Noise(Bars b, int i, DateTime et, int t, bool live)
+        {
+            bool exitLong, exitShort;
+            PXNoiseSignal sig = noise.OnBar(et, inst.FullName, b.GetOpen(i), b.GetHigh(i), b.GetLow(i), b.GetClose(i), b.GetVolume(i), out exitLong, out exitShort);
+            NoiseStatus = noise.TodayOk ? "ready, stop " + (noise.StopK * noise.TodayRange).ToString("F1") + " pts" : "not ready today (needs 8 full sessions in the last 14; no half days)";
+            if (sig != null)
+            {
+                noiseSeen++;
+                if (noiseReplay != null)
+                    try
+                    {
+                        var ci = CultureInfo.InvariantCulture;
+                        noiseReplay.WriteLine(sig.Time.ToString("yyyy-MM-dd HH:mm", ci) + "," + (sig.Dir > 0 ? "LONG" : "SHORT") + "," + sig.StopPts.ToString("F2", ci) + "," +
+                            sig.Close.ToString("F2", ci) + "," + sig.Vwap.ToString("F2", ci) + "," + sig.Top.ToString("F2", ci) + "," + sig.Bottom.ToString("F2", ci));
+                    }
+                    catch { }
+            }
+            if (!live) return;
+            if (t >= 160000 && t < 180000) { FlattenSession("NOISE"); return; }
+            // trailing exit first (a trade opened on this bar's signal is checked from the next half hour on)
+            if (exitLong || exitShort)
+                foreach (KeyValuePair<string, Account> kv in accts)
+                {
+                    PXRuntime r;
+                    if (!rt.TryGetValue(kv.Key, out r) || !r.InTrade || r.SessionName != "NOISE" || !r.ExitsPlaced) continue;
+                    if ((r.Dir > 0 && exitLong) || (r.Dir < 0 && exitShort))
+                    {
+                        PXStore.Log(r.Account, "NOISE exit: " + (r.Dir > 0 ? "long" : "short") + " back inside the noise area at " + et.ToString("HH:mm"));
+                        try { FlatAcct(kv.Value); } catch { }
+                    }
+                }
+            if (sig == null || Paused) return;
+            SignalsToday++;
+            LastSignal = et.ToString("HH:mm") + " NOISE " + (sig.Dir > 0 ? "LONG" : "SHORT") + " (stop " + sig.StopPts.ToString("F1") + " pts)";
+            PXStore.Log("engine", "NOISE signal " + LastSignal + " close " + sig.Close + " vwap " + sig.Vwap.ToString("F2") + " band " + sig.Bottom.ToString("F2") + "/" + sig.Top.ToString("F2"));
+            var nst = new SessState { FairTime = et.Date.AddHours(9).AddMinutes(30), Set = true, OpenDir = sig.Dir };
+            double stop = Math.Round(sig.StopPts * 4) / 4.0;
+            if (!TryOne(noiseSess, nst, sig.Dir, false, et, stop)) LastSignal += " (no account took it)";
         }
 
         // =================================================================================
@@ -2009,6 +2220,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             if (name == "PRACTICE") return true;
             string list = string.IsNullOrWhiteSpace(a.Sessions) ? "NY" : a.Sessions;
+            if (name == "NOISE") return TradesSession(a, "NY") || list.IndexOf("NOISE", StringComparison.OrdinalIgnoreCase) >= 0;   // a New York day-session source
             if (list.Trim().Equals("ALL", StringComparison.OrdinalIgnoreCase)) return true;
             foreach (string x in list.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries))
                 if (x.Trim().Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
@@ -2165,7 +2377,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             double pv = inst.MasterInstrument.PointValue;
             double buffer = r.Equity - r.Floor;
-            PXPlan plan = PXRisk.Plan(a, f, r.Equity, r.Floor, r.DayStart, pv, stratStop);
+            PXPlan plan = PXRisk.Plan(a, f, r.Equity, r.Floor, r.DayStart, pv, stratStop, s.Name == "NOISE" ? PXStore.D("NoiseRR", 2.5) : 0);
             int qty = plan.Qty;
             if (maxTotal > 0) qty = Math.Min(qty, maxTotal - totalOpen);
             if (qty < 1)
@@ -2181,7 +2393,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!double.TryParse(ew, NumberStyles.Float, CultureInfo.InvariantCulture, out winP) || winP <= 0 || winP >= 1)
                 winP = Math.Min(0.95, (1 + PXStore.D("ExpectedEdgeR", 0.10)) / (1 + Math.Max(0.1, plan.Rr)));
             r.Dir = sig; r.Qty = qty; r.StopPts = plan.StopPts; r.TgtPts = plan.TgtPts; r.Rr = plan.Rr; r.Stage = plan.Stage;
-            r.StratName = test ? "Test" : s.Name == "PRACTICE" ? "Practice" : "FairValue";
+            r.StratName = test ? "Test" : s.Name == "PRACTICE" ? "Practice" : s.Name == "NOISE" ? "NoiseArea" : "FairValue";
             r.PlannedRisk = qty * plan.StopPts * pv;
             r.ExpR = winP * plan.Rr - (1 - winP);
             r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
@@ -2925,6 +3137,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (ErrorsToday > 0) add(1, ErrorsToday + " order error(s) today. See logs\\<account>.log and the To-Do tab.");
                 add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries, " + HedgeSkipsToday + " hedge-guard skips. Last signal: " + LastSignal);
                 if (IsPractice) add(1, "Strategy = Practice (placeholder for testing the workflow, not an edge). Sim accounts only.");
+                if (!IsPractice && NoiseOn && Running) add(noise != null && noise.TodayOk ? 0 : 1, "Noise area: " + (NoiseStatus.Length > 0 ? NoiseStatus : "waiting for data"));
                 int high; lock (PXStore.Gate) { high = PXStore.Todos.Count(t => !t.Done && t.Priority == 1); }
                 if (high > 0) add(1, high + " HIGH item(s) waiting on the To-Do tab.");
             }

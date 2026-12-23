@@ -38,6 +38,8 @@ Week 4 - steady running
 - [ ] I research candidates on your data, staying with JJ's approach: tune on one period, test on another, costs on.
 - [ ] Pass bar: profit factor above 1.15 out of sample, enough signals a day for the account count, prop simulation return above 2x per fee dollar.
 - [ ] Pick stop / RR per stage from the research and enter them in Risk & RR.
+- [ ] Noise area (branch claude/noise-area): merge after the untouched sim week, set Strategy = NoiseArea on the sims, compare `noise_replay.csv` and the live NOISE signals with your chart for a few days.
+- [ ] Stalled low-buffer accounts: fixed on the same branch (`LastContractPctOfBuffer`); check a LOW_BUFFER account still takes its last 1-contract trade.
 - [ ] Run the chosen strategy on the sim accounts for 2 weeks (Strategy = FairValue or the new one). Results within the expected range; edge check line not alarming once 30+ trades exist.
 
 ## Phase 3 - Go live (small first)

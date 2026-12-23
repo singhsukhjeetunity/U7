@@ -64,6 +64,15 @@ line matches the Risk & RR row. Clear Force stage afterwards.
 - [ ] Contract roll (Mar 11): health turns orange about 5 days before. Change Instrument to MNQ 06-27, Save & apply:
       health says "press Stop, then Start". After Start, any position left in the old contract is listed as not managed.
 
+## Noise area (v14 branch, Strategy = NoiseArea)
+- [ ] Start: the log says `NOISE history: N signals replayed ... today ready`; noise_replay.csv exists. Pick 3 rows and check
+      them on a 1-minute chart (close outside the band and on the VWAP side at that half hour).
+- [ ] A live signal goes to one account only, with stop = the logged stop (points) and target = 2.5 x stop.
+- [ ] A NOISE trade that falls back inside the area is closed at the next half hour (`NOISE exit` in the account log);
+      anything still open is closed at 16:00.
+- [ ] Half day (Dec 24, Dec 31 if early): no NOISE signals, Health says not ready today.
+- [ ] Low buffer: an account with buffer under 2x one contract's risk still takes 1 contract (`last contract:` in its log).
+
 ## Other
 - [ ] Ledger: add an Eval fee and a Payout with the form; totals update; reopen U7 and both rows are still there.
 - [ ] Reset history with the bot running: refused. Stopped: warning, then type RESET. Accounts/firms kept, history empty, backup folder made.
