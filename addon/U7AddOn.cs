@@ -2256,17 +2256,17 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     PXRuntime r;
                     if (!rt.TryGetValue(ac.Name, out r)) return;
-                    if (e.OrderState == OrderState.Rejected) { ErrorsToday++; PXStore.Log(r.Account, "REJECTED " + n + ": " + e.Comments); }
+                    if (e.OrderState == OrderState.Rejected) { ErrorsToday++; PXStore.Log(r.Account, "REJECTED " + n + " (" + e.Order.OrderAction + " " + e.Order.OrderType + " " + e.Order.Quantity + ")"); }
                     if (n == "PB-entry" && (e.OrderState == OrderState.Rejected || e.OrderState == OrderState.Cancelled) && e.Order.Filled == 0 && r.InTrade && !r.ExitsPlaced)
                     {
                         r.InTrade = false;
                         if (r.StratName != "Test") r.TradesToday = Math.Max(0, r.TradesToday - 1);
-                        PXStore.AddAction(2, "CHECK ACCOUNT", r.Account, "", "An entry order was " + e.OrderState.ToString().ToLowerInvariant() + ": " + e.Comments + ". The account is free again.");
+                        PXStore.AddAction(2, "CHECK ACCOUNT", r.Account, "", "An entry order was " + e.OrderState.ToString().ToLowerInvariant() + " (see the NinjaTrader Log tab for the reason). The account is free again.");
                     }
                     else if ((n == "PB-stop" || n == "PB-tgt") && e.OrderState == OrderState.Rejected && inst != null && !IsFlat(ac))
                     {
                         PXStore.Log(r.Account, "exit order rejected, closing the position so it is not left without a stop");
-                        PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "A " + (n == "PB-stop" ? "stop" : "target") + " order was rejected (" + e.Comments + "), so U7 closed the position. Check the Orders tab.");
+                        PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "A " + (n == "PB-stop" ? "stop" : "target") + " order was rejected (reason in the NinjaTrader Log tab), so U7 closed the position. Check the Orders tab.");
                         try { FlatAcct(ac); } catch { }
                     }
                 }
