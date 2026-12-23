@@ -1,4 +1,4 @@
-# U7 v13.2 - how to validate it (sim accounts only)
+# U7 v13.3 - how to validate it (sim accounts only)
 
 Tick each box. If one fails, send me the matching file from Documents\NinjaTrader 8\U7\logs\ (and a screenshot).
 Times are New York time.
@@ -10,7 +10,9 @@ Times are New York time.
 - [ ] Sim accounts at $25,000 (Accounts tab > right-click > Add Simulation Account). Sim101 imports too.
 - [ ] Accounts tab: Import, pick each Firm (e.g. Lucid Flex 25K), State Eval, StartBalance 25000, leave Own profit target 0, On. Save & apply.
 - [ ] Close and reopen U7: every account still shows its firm; bottom bar says Saved.
-- [ ] Firms tab: Lucid Flex 25K shows target 1250, eval consistency 40. Dashboard progress for those accounts reads "$x/1250".
+- [ ] Firms tab: Lucid Flex 25K shows target 1250, eval consistency 40, floor locks at +100, funded size scaling 10;1000:20.
+      Dashboard progress for those accounts reads "$x/1250".
+- [ ] Tradeify rows show Automation = Banned. If you test Tradeify sim accounts, set their rows to Allowed and Save & apply.
 - [ ] Risk preview: each account shows a stage and a size/stop/target. Check one by hand:
       risk = room to floor x RiskValue (1000 x 0.20 = $200) -> contracts = 200 / (25 pts x $2) = 4.
 - [ ] Goals tab: a row for this month. "Build today's plan now" -> PLAN items appear on the To-Do.
@@ -48,6 +50,8 @@ line matches the Risk & RR row. Clear Force stage afterwards.
 - [ ] Payout eligible: shown in the Payout column first; "REQUEST PAYOUT up to $X" only once the account is flat.
       Withdraw that amount from the sim account, StartBalance = new balance, CycleStart = today, PayoutsTaken +1,
       Ledger row, Save & apply. Floor must NOT jump up after the payout. Winning days start again from 0.
+- [ ] Lucid Flex 25K funded: first trades are at most 10 micros; once the account has closed a day $1,000+ up, up to 20.
+- [ ] Floor: after a Lucid eval is $1,100+ up at a close, Drawdown floor shows 25,100 and stops there.
 - [ ] Daily loss guard: a firm with a daily loss limit stops the account for the day at 80% of it.
 
 ## Safety

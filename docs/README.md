@@ -18,6 +18,23 @@
 - Sim check: two Sim accounts on the same firm, Test LONG on one, then Test SHORT on the other: the second must say
   "No trade" and its log must show `SKIP hedge guard`. Logic tests: `research/ntstub/hedge/` (21 scenarios).
 
+## v13.3 (2026-12-23) - firm rules checked on the firms' own sites
+- Firm rows corrected (applied to saved data only where a value is still the old built-in one, so your edits stay):
+  MFFU payout buffers and Rapid contract limits, MFFU Builder 150K cap 3,500, FTMO Growth 100K/150K drawdown
+  3,000/4,500, Lucid Pro has no eval consistency rule, eval prices for Tradeify, FundedNext and FTMO.
+  New rows: MFFU Rapid EOD 25K/50K, Tradeify Growth Gauntlet 25K-150K.
+- Tradeify rows are now Automation = Banned: Tradeify allows a bot only if it runs at Tradeify alone. Set them back
+  to Allowed on the Firms tab if you test or run Tradeify on its own.
+- New Firms columns: "Floor locks at initial + $" (100 at Lucid/Tradeify/MFFU/FundedNext, 0 at FTMO),
+  "Payout locks floor" (Lucid Flex, FundedNext Flex, MFFU Pro/Builder: floor sits at the lock level from the first
+  payout), "Funded drawdown type" (MFFU Rapid: intraday trailing when funded), "Funded size scaling"
+  (Lucid Flex 25K: 10 micros, 20 from $1,000 end-of-day profit; Tradeify Select 25K/50K too).
+- Payout buffer is measured from the initial balance (it is an absolute balance at the firms), not from the
+  balance after the last payout. "REQUEST PAYOUT" also needs the withdrawable amount to reach the firm minimum.
+- Health warns when more accounts are enabled at a firm than it allows (Lucid 10 total / 5 funded, Tradeify 5
+  funded, MFFU 10 evals / 5 funded, FundedNext 5 funded, FTMO 3 funded).
+- Not handled by the add-on (do it by hand): MFFU Rapid / Rapid EOD funded accounts may not trade Tier 1 news.
+
 ## v13.2 (2026-12-23) - audit before the holiday test
 - Holiday calendar (Settings: MarketClosures, CME Globex equity futures, New York time): Dec 24 early close 13:15,
   Dec 25 closed, Dec 31 no evening session, Jan 1 closed, and the 2027 holidays. On an early close or holiday halt,
