@@ -24,6 +24,9 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v16 (signal alerts): U7 reads the signal itself from the 1-minute bars (setting SignalRule) and tells you to press: sound,
+// lit button, pop-up on top of your other windows, countdown. It still sends nothing until you click. The rule in use is a
+// PLACEHOLDER without an edge; the real rule goes into PXEngine.RuleSignal.
 // v15 (button-press trading): U7 creates no signals of its own unless you switch that on. You press BUY or SELL on the
 // Dashboard; U7 picks the next account in line and places one trade with the size, stop and target of its stage.
 //   * one click = one trade on one account, never the same signal on several accounts
@@ -263,6 +266,18 @@ namespace NinjaTrader.NinjaScript.AddOns
         public bool SameTrade(PXNext o) { return o != null && o.Account == Account && o.Qty == Qty && o.StopPts == StopPts && o.TgtPts == TgtPts; }
     }
 
+    // A signal U7 found, waiting for your click.
+    public class PXAlert
+    {
+        public int Id, Dir;
+        public string Rule = "", Note = "";
+        public double Price;
+        public DateTime At, Until;
+        public string Side { get { return Dir > 0 ? "BUY" : "SELL"; } }
+        public bool IsTest { get { return Rule == "Placeholder"; } }   // no edge: its trades stay out of the statistics
+        public int SecondsLeft { get { return Math.Max(0, (int)Math.Ceiling((Until - DateTime.Now).TotalSeconds)); } }
+    }
+
     public class PXFirmStat
     {
         public string Firm { get; set; }
@@ -377,6 +392,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             new[] { "Instrument", "MNQ 03-27" },       // update at each contract roll (the status light warns you before the roll)
             new[] { "Strategy", "Manual" },            // Manual = you press BUY / SELL | FairValue = U7 also trades its own NY open signals
+            new[] { "SignalRule", "Placeholder" },     // Placeholder | FairValue | Off: the rule U7 watches for you; you still press the button
+            new[] { "SignalHours", "09:30-15:30" },    // New York time in which the Placeholder rule may signal
+            new[] { "SignalValidSec", "120" },         // a signal not clicked within this many seconds counts as missed
+            new[] { "SignalSound", "true" },
+            new[] { "SignalPopup", "true" },
             new[] { "FlattenTime", "155500" },         // open trades are closed at this New York time (HHmmss)
             new[] { "ManualClickGapSec", "2" },        // a second click within this many seconds is ignored (double-click guard)
             new[] { "EvalNearTargetPct", "0.75" },     // eval profit >= 75% of target -> stage EVAL_NEAR_TARGET
@@ -771,6 +791,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             { "Instrument", new[] { "1 Market", "Contract to trade, e.g. MNQ 03-27. Change it at each roll (the status light warns you)." } },
             { "Strategy", new[] { "2 Trading", "Manual = U7 never trades by itself, you press BUY or SELL. FairValue = U7 also trades its own NY open signals on firms marked Allowed (press Stop, then Start, and reopen this window to see its settings)." } },
+            { "SignalRule", new[] { "2 Trading", "What U7 watches for you in Manual mode. Placeholder = 9 / 21 average cross, ONLY for trying out the alerts, it has no edge. FairValue = U7's NY open rule (press Stop, then Start). Off = no signals." } },
+            { "SignalHours", new[] { "2 Trading", "New York time in which the Placeholder rule may signal, e.g. 09:30-15:30, or 18:00-15:30 for the whole session. FairValue uses its own session times." } },
+            { "SignalValidSec", new[] { "2 Trading", "How long a signal waits for your click before it counts as missed." } },
+            { "SignalSound", new[] { "2 Trading", "true = a rising sound for BUY, a falling one for SELL." } },
+            { "SignalPopup", new[] { "2 Trading", "true = a small window on top of your other windows with the button in it. The U7 window must be open (it may be minimised)." } },
             { "FlattenTime", new[] { "2 Trading", "Trades still open are closed at this time, New York HHmmss. BUY and SELL are off from then until 18:00." } },
             { "ManualClickGapSec", new[] { "2 Trading", "A second click within this many seconds is ignored, so a double-click cannot place two trades." } },
             { "MinBodyAtr", new[] { "6 Automatic signals", "FairValue: displacement candle body must be at least this x ATR(14)." } },
@@ -905,6 +930,23 @@ namespace NinjaTrader.NinjaScript.AddOns
                     string path = Path.Combine(Dir, "logs", account + ".log");
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
                     File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | " + msg + Environment.NewLine);
+                }
+            }
+            catch { }
+        }
+
+        // One line per signal: what became of it and how fast you were.
+        public static void LogSignal(PXAlert a, string result, string account, double priceNow)
+        {
+            try
+            {
+                lock (Gate)
+                {
+                    string path = Path.Combine(Dir, "Signals.csv");
+                    if (!File.Exists(path)) File.WriteAllText(path, "Time,Rule,Note,Side,Price,Result,Seconds,PriceThen,Account" + Environment.NewLine);
+                    var x = new[] { a.At.ToString("yyyy-MM-dd HH:mm:ss"), a.Rule, a.Note, a.Side, a.Price.ToString(CultureInfo.InvariantCulture), result,
+                        (DateTime.Now - a.At).TotalSeconds.ToString("F0", CultureInfo.InvariantCulture), priceNow.ToString(CultureInfo.InvariantCulture), account };
+                    File.AppendAllText(path, string.Join(",", x.Select(v => (v ?? "").Replace(',', ';')).ToArray()) + Environment.NewLine);
                 }
             }
             catch { }
@@ -1879,6 +1921,24 @@ namespace NinjaTrader.NinjaScript.AddOns
         // false = Manual (default): U7 only trades when you press BUY or SELL
         public static bool IsAuto { get { return "FairValue".Equals(PXStore.S("Strategy", "Manual").Trim(), StringComparison.OrdinalIgnoreCase); } }
         readonly HashSet<string> skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // accounts you skipped in the Next up panel
+        // signal alerts (Manual mode)
+        static readonly PXSession alertSess = new PXSession { Name = "SIGNAL", Enabled = true, EndTime = 235959 }, testSess = new PXSession { Name = "PLACEHOLDER", Enabled = true, EndTime = 235959 };
+        static int alertIds;
+        volatile PXAlert alert;
+        public int AlertsToday, AlertsTaken, AlertsMissed;
+        double takenSec;                             // total seconds from signal to click today
+        public static string AlertRule
+        {
+            get
+            {
+                if (IsAuto) return "Off";            // U7 trades those signals itself
+                string s = PXStore.S("SignalRule", "Placeholder").Trim();
+                return s.Equals("FairValue", StringComparison.OrdinalIgnoreCase) ? "FairValue" : s.Equals("Placeholder", StringComparison.OrdinalIgnoreCase) ? "Placeholder" : "Off";
+            }
+        }
+        // The signal that waits for your click now, or null.
+        public PXAlert Alert { get { PXAlert a = alert; return a != null && DateTime.Now < a.Until ? a : null; } }
+        static bool ByClick(PXSession s) { return s == manualSess || s == alertSess || s == testSess; }
         string pinned = "";                          // account you picked by hand for the next trade
         DateTime lastClick = DateTime.MinValue;
 
@@ -1903,7 +1963,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 List<PXAccount> rows;
                 lock (PXStore.Gate) { rows = PXStore.Accounts.ToList(); }
                 foreach (PXAccount a in rows) AddRuntime(a);
-                SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0; LastSignal = "none yet"; skipped.Clear(); pinned = ""; LastPriceTime = DateTime.MinValue;
+                SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0; LastSignal = "none yet"; skipped.Clear(); pinned = ""; LastPriceTime = DateTime.MinValue; ResetAlerts();
 
                 req = new BarsRequest(inst, 400);
                 req.BarsPeriod = new BarsPeriod { BarsPeriodType = BarsPeriodType.Minute, Value = 1 };
@@ -1927,7 +1987,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (b.Count > 1) { LastBarLocal = DateTime.Now; LastBarEt = ToEt(b.GetTime(b.Count - 2)); }
                 foreach (PXRuntime x in rt.Values) RestoreState(x);
                 seeded = true; Running = true;
-                Status = "Running (" + inst.FullName + ", " + (IsAuto ? "automatic FairValue signals + your clicks" : "manual: trades only when you click") + ")";
+                Status = "Running (" + inst.FullName + ", " + (IsAuto ? "automatic FairValue signals + your clicks" : "manual: trades only when you click; signal rule: " + AlertRule) + ")";
             }
         }
 
@@ -2039,6 +2099,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     try { req.Dispose(); } catch { }
                     req = null;
                 }
+                EndAlert("stopped", "");
                 Running = false; seeded = false; Status = "Stopped";
             }
         }
@@ -2047,7 +2108,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             lock (gate)
             {
-                Paused = true; PauseReason = "KILL pressed";
+                Paused = true; PauseReason = "KILL pressed"; EndAlert("killed", "");
                 foreach (PXRuntime r in rt.Values) { r.Halted = true; r.HaltReason = "killed"; }
                 FlattenAll();
                 Status = "KILLED - press Stop, then Start to resume";
@@ -2095,6 +2156,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             curDate = d; sess = new Dictionary<string, SessState>(); skipped.Clear();
             SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0; HedgeSkipsToday = 0;
+            AlertsToday = 0; AlertsTaken = 0; AlertsMissed = 0; takenSec = 0;
             foreach (PXRuntime r in rt.Values)
             {
                 r.TradesToday = 0; r.TradesBySession.Clear();
@@ -2121,7 +2183,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (live && early > 0 && t >= PXCal.Minus(early, 5) && t < 180000) FlattenOpenTrades("early close " + early);
             // Daily close (day session only, so a trade placed in the evening is not closed at once)
             if (live && t >= PXStore.I("FlattenTime", 155500) && t < 180000) FlattenOpenTrades("daily close time");
-            if (!IsAuto) return;                      // Manual: no signals, you press BUY or SELL
+            string rule = AlertRule;
+            if (!IsAuto && rule != "FairValue")       // Manual: U7 only tells you to press
+            {
+                if (live && i >= b.Count - 2 && rule != "Off" && !Paused && InHours(et))   // newest bar only: no old signals after a data gap
+                {
+                    int dir = RuleSignal(b, i);
+                    if (dir != 0) RaiseAlert(dir, rule, "", c);
+                }
+                return;
+            }
 
             foreach (PXSession s in sessions)
             {
@@ -2135,14 +2206,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (t == s.FairBarTime) { st.Fair = c; st.FairTime = et; st.Set = true; st.Pending = true; st.OpenDir = 0; continue; }
                 if (st.Set && st.Pending) { st.OpenDir = c >= o ? 1 : -1; st.OpenBody = Math.Abs(c - o); st.Pending = false; continue; }
                 if (!live || !st.Set || st.OpenDir == 0) continue;
-                if (t >= s.EndTime) { FlattenSession(s.Name); continue; }
+                if (t >= s.EndTime) { if (IsAuto) FlattenSession(s.Name); continue; }
                 if (t < s.FairBarTime || Paused) continue;
 
                 bool isRev;
                 int sig = GetSignal(b, i, et, s, st, out isRev);
                 if (sig != 0 && isRev && PXStore.B("OneReversionPerSession", true) && st.Revs >= 1) sig = 0;
                 if (sig != 0 && i - lastSignalBar <= PXStore.I("SignalCooldownBars", 2)) sig = 0;
-                if (sig != 0)
+                if (sig != 0 && !IsAuto)
+                {
+                    st.Signals++; if (isRev) st.Revs++; lastSignalBar = i;
+                    if (i >= b.Count - 2) RaiseAlert(sig, rule, s.Name + (isRev ? " reversion" : " continuation"), c);
+                }
+                else if (sig != 0)
                 {
                     SignalsToday++; LastSignal = et.ToString("HH:mm") + " " + s.Name + " " + (sig > 0 ? "LONG" : "SHORT") + (isRev ? " reversion" : " continuation");
                     bool took = TryOne(s, st, sig, et);
@@ -2151,6 +2227,82 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
             }
         }
+
+        // =================================================================================
+        // SIGNAL RULE: PUT THE REAL RULE HERE. Called once for every closed 1-minute bar i.
+        // Return +1 = tell me to BUY, -1 = tell me to SELL, 0 = nothing. Stop and target come from Risk & RR.
+        // PLACEHOLDER: the 9-bar average crosses the 21-bar average. It has no edge, it only makes signals to practise with.
+        // =================================================================================
+        static int RuleSignal(Bars b, int i)
+        {
+            const int fast = 9, slow = 21, back = 150;
+            if (i < 60) return 0;
+            int from = Math.Max(0, i - back);
+            double f = b.GetClose(from), s = f, wasF = f, wasS = s;
+            for (int k = from + 1; k <= i; k++)
+            {
+                wasF = f; wasS = s;
+                f += (b.GetClose(k) - f) * 2 / (fast + 1);
+                s += (b.GetClose(k) - s) * 2 / (slow + 1);
+            }
+            return wasF <= wasS && f > s ? 1 : wasF >= wasS && f < s ? -1 : 0;
+        }
+
+        // "09:30-15:30" or, across midnight, "18:00-15:30". False if the text cannot be read.
+        public static bool ParseHours(string text, out TimeSpan from, out TimeSpan to)
+        {
+            from = to = TimeSpan.Zero;
+            string[] p = (text ?? "").Split('-');
+            return p.Length == 2 && TimeSpan.TryParseExact(p[0].Trim(), @"h\:mm", CultureInfo.InvariantCulture, out from) && TimeSpan.TryParseExact(p[1].Trim(), @"h\:mm", CultureInfo.InvariantCulture, out to);
+        }
+
+        static bool InHours(DateTime et)
+        {
+            TimeSpan a, z, n = et.TimeOfDay;
+            if (!ParseHours(PXStore.S("SignalHours", "09:30-15:30"), out a, out z)) return false;   // Health checks says so
+            return a <= z ? n >= a && n < z : n >= a || n < z;
+        }
+
+        void ResetAlerts() { alert = null; AlertsToday = 0; AlertsTaken = 0; AlertsMissed = 0; takenSec = 0; }
+
+        // A signal: if an account can take it, it waits for your click. One signal at a time, the newest counts.
+        void RaiseAlert(int dir, string rule, string note, double price)
+        {
+            EndAlert(Alert == null ? "missed" : "replaced by a newer signal", "");
+            int sec = Math.Max(5, PXStore.I("SignalValidSec", 120));
+            var a = new PXAlert { Id = Interlocked.Increment(ref alertIds), Dir = dir, Rule = rule, Note = note, Price = price, At = DateTime.Now, Until = DateTime.Now.AddSeconds(sec) };
+            AlertsToday++; LastSignal = NowEt().ToString("HH:mm") + " " + a.Side + " (" + rule + ")";
+            alert = a;                               // set first: Next() then looks for an account that may take this side
+            PXNext n = Next();
+            string no = n.Block.Length > 0 ? n.Block : dir > 0 ? n.BuyBlock : n.SellBlock;
+            if (no.Length == 0) { PXStore.Log("engine", "SIGNAL " + a.Side + " [" + rule + "] at " + price + ", next up " + n.Account); return; }
+            alert = null; AlertsMissed++; LastSignal += " (no account could take it)";
+            PXStore.LogSignal(a, "no account could take it: " + no, "", LastPrice);
+        }
+
+        void EndAlert(string result, string account)
+        {
+            PXAlert a = alert;
+            if (a == null) return;
+            alert = null;
+            if (result == "taken") { AlertsTaken++; takenSec += (DateTime.Now - a.At).TotalSeconds; } else AlertsMissed++;
+            PXStore.LogSignal(a, result, account, LastPrice);
+        }
+
+        // "Not this one" on the pop-up.
+        public void DismissAlert(int id) { lock (gate) { if (alert != null && alert.Id == id) EndAlert("passed by you", ""); } }
+
+        // What the panel shows while no signal is waiting.
+        public string AlertLine()
+        {
+            string rule = AlertRule;
+            if (rule == "Off") return IsAuto ? "" : "Signal rule: off. You decide when to click.";
+            return (rule == "Placeholder" ? "Watching: placeholder rule, " + PXStore.S("SignalHours", "") + " ET. For practice on sim, it has no edge." : "Watching: NY open rule (FairValue).") +
+                "   Today: " + AlertsToday + " signals, " + AlertsTaken + " taken" + (AlertsTaken > 0 ? " (" + (takenSec / AlertsTaken).ToString("F0") + " s on average)" : "") + ", " + AlertsMissed + " not taken.";
+        }
+
+        // Points the price has moved since the signal, in its direction: plus = you would now enter at a worse price.
+        public double AlertMove(PXAlert a) { return LastPrice > 0 ? (LastPrice - a.Price) * a.Dir : 0; }
 
         // =================================================================================
         // STRATEGY LOGIC (JJ-style fair value) - the only strategy-specific code.
@@ -2284,6 +2436,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (line.All(x => skipped.Contains(x.Item1.Account))) skipped.Clear();   // went all the way round
                 // skipped accounts go to the back of the line, a picked account to the front
                 line = line.OrderBy(x => x.Item1.Account == pinned ? 0 : skipped.Contains(x.Item1.Account) ? 2 : 1).ToList();
+                PXAlert al = Alert;
+                if (al != null && HedgeBlock(line[0].Item2, line[0].Item3, al.Dir) != null)
+                {
+                    // the first in line would hedge on this signal: bring up the first account that may take it
+                    int free = line.FindIndex(x => HedgeBlock(x.Item2, x.Item3, al.Dir) == null);
+                    if (free > 0) { var x = line[free]; line.RemoveAt(free); line.Insert(0, x); }
+                }
                 var top = line[0];
                 PXPlan pl = top.Item4;
                 n.Account = top.Item1.Account; n.Firm = top.Item2.Firm; n.State = top.Item2.State; n.Stage = pl.Stage; n.Why = pl.Why; n.Note = pl.Note; n.Rule = pl.Rule;
@@ -2314,12 +2473,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // BUY (dir 1) or SELL (dir -1). shown = what the panel displayed when you clicked: if anything changed since, nothing is sent.
-        public string ManualTrade(int dir, PXNext shown)
+        // alertId = the signal the clicked button belonged to (0 = none): if that signal has ended, nothing is sent.
+        public string ManualTrade(int dir, PXNext shown, int alertId = 0)
         {
             lock (gate)
             {
                 string no = "Nothing sent: ", side = dir > 0 ? "BUY" : "SELL";
                 if ((DateTime.Now - lastClick).TotalSeconds < PXStore.D("ManualClickGapSec", 2)) return no + "second click too soon after the last one.";
+                PXAlert al = Alert;
+                if (alertId > 0 && (al == null || al.Id != alertId || al.Dir != dir)) return no + "that signal has ended.";
+                if (al != null && al.Dir != dir) return no + "the signal says " + al.Side + ". Pass on it first to trade the other way.";
                 PXRuntime r; Account ac = null; PXAccount a = null; PXFirm f = null;
                 if (shown == null || string.IsNullOrEmpty(shown.Account)) return no + "no account is next up.";
                 if (rt.TryGetValue(shown.Account, out r) && accts.TryGetValue(shown.Account, out ac) && (a = AccountRow(shown.Account)) != null) f = PXStore.FindFirm(a.Firm);
@@ -2330,9 +2493,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string hedge = dir > 0 ? n.BuyBlock : n.SellBlock;
                 if (hedge.Length > 0) return no + "it would hedge. " + hedge;
                 lastClick = DateTime.Now;
-                int q = Enter(r, manualSess, dir, PXStore.I("MaxTotalContracts", 0), TotalOpen());
+                int q = Enter(r, al == null ? manualSess : al.IsTest ? testSess : alertSess, dir, PXStore.I("MaxTotalContracts", 0), TotalOpen());
                 if (q < 1) return no + "see logs\\" + n.Account + ".log for the reason.";
                 skipped.Clear(); pinned = "";
+                if (al != null) EndAlert("taken", n.Account);
                 SignalsToday++; LastSignal = NowEt().ToString("HH:mm") + " your " + side;
                 return side + " sent: " + q + " " + inst.MasterInstrument.Name + " on " + n.Account + ", stop " + n.StopPts + " and target " + n.TgtPts + " points from the fill, risk $" + n.Risk.ToString("N0") + ".";
             }
@@ -2435,7 +2599,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (qty < 1)
             {
                 PXStore.Log(r.Account, "SKIP [" + plan.Stage + "] " + plan.Note + " buffer=" + buffer.ToString("F0"));
-                if (s != manualSess) r.TradesBySession[s.Name] = a.MaxTradesPerSession;   // skip the rest of this session
+                if (!ByClick(s)) r.TradesBySession[s.Name] = a.MaxTradesPerSession;   // skip the rest of this session
                 return 0;
             }
 
@@ -2445,7 +2609,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!double.TryParse(ew, NumberStyles.Float, CultureInfo.InvariantCulture, out winP) || winP <= 0 || winP >= 1)
                 winP = Math.Min(0.95, (1 + PXStore.D("ExpectedEdgeR", 0.10)) / (1 + Math.Max(0.1, plan.Rr)));
             r.Dir = sig; r.Qty = qty; r.StopPts = plan.StopPts; r.TgtPts = plan.TgtPts; r.Rr = plan.Rr; r.Stage = plan.Stage;
-            r.StratName = s == manualSess ? "Manual" : "FairValue";
+            r.StratName = s == testSess ? "Placeholder" : ByClick(s) ? "Manual" : "FairValue";
             r.PlannedRisk = qty * plan.StopPts * pv;
             r.ExpR = winP * plan.Rr - (1 - winP);
             r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
@@ -2609,6 +2773,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 lock (gate)
                 {
                     if (!Running) return;
+                    if (alert != null && Alert == null) EndAlert("missed", "");
                     CheckAccounts();
                     GuardBrackets();
                     if (planDate != DateTime.Now.Date) { planDate = DateTime.Now.Date; PXPlanner.Build(); RollCheck(true); }
@@ -3247,6 +3412,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (ErrorsToday > 0) add(1, ErrorsToday + " order error(s) today. See logs\\<account>.log and the To-Do tab.");
                 add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries, " + HedgeSkipsToday + " hedge-guard skips. Last signal: " + LastSignal);
                 if (Running && !IsAuto && !Paused) add(0, "Manual mode: U7 opens nothing by itself. It still closes trades at the daily close time, on a firm limit, or when a stop is missing.");
+                TimeSpan hf, ht;
+                if (AlertRule == "Placeholder" && !ParseHours(PXStore.S("SignalHours", ""), out hf, out ht)) add(1, "SignalHours cannot be read, so there are no signals. Write it like 09:30-15:30.");
                 if (Running && IsAuto) add(0, "Automatic FairValue signals are on for firms marked Allowed. Manual only firms trade on your clicks.");
                 int high; lock (PXStore.Gate) { high = PXStore.Todos.Count(t => !t.Done && t.Priority == 1); }
                 if (high > 0) add(1, high + " HIGH item(s) waiting on the To-Do tab.");
@@ -3403,6 +3570,18 @@ namespace NinjaTrader.NinjaScript.AddOns
         Button buyBtn, sellBtn, skipBtn;
         TextBlock nextTitle, nextTrade, nextInfo, nextAfter, buyWhy, sellWhy, clickResult;
         Expander healthExp;
+        // signal alert
+        TextBlock signalText;
+        Border tradeCard;
+        DispatcherTimer fast;
+        PXAlert seen;                                // the signal the window shows now
+        static int popupFor;                         // with two U7 windows open, only one shows the pop-up and plays the sound
+        Window popup;
+        TextBlock popHead, popTrade, popInfo, popResult;
+        Button popBtn, popNo;
+        DateTime popSince, popClose = DateTime.MaxValue;
+        bool popSample;
+        Point? popAt;                                // where you dragged the pop-up to
         int healthLevel = -1;
         PXNext shown;                                // exactly what the panel shows; a click sends this trade or nothing
         // optimizer
@@ -3421,7 +3600,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             timer.Tick += (s, e) => Refresh();
             timer.Start();
-            Closed += (s, e) => { timer.Stop(); if (opt != null) opt.Cancel = true; };
+            fast = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            fast.Tick += (s, e) => { try { WatchAlert(); } catch (Exception ex) { PXStore.Log("engine", "alert window " + ex.Message); } };
+            fast.Start();
+            Closed += (s, e) => { timer.Stop(); fast.Stop(); ClosePopup(); if (opt != null) opt.Cancel = true; };
             Refresh();
         }
 
@@ -3730,6 +3912,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             Grid.SetColumn(left, 0); Grid.SetColumn(right, 2);
 
             var mid = new StackPanel { Margin = new Thickness(14, 6, 14, 6) };
+            signalText = new TextBlock { FontSize = 13, Foreground = Grey, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
             nextTitle = new TextBlock { FontSize = 18, FontWeight = FontWeights.Bold, Foreground = Ink, TextWrapping = TextWrapping.Wrap };
             nextTrade = new TextBlock { FontSize = 16, FontWeight = FontWeights.Bold, Foreground = Blue, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 3) };
             nextInfo = new TextBlock { Foreground = Grey, TextWrapping = TextWrapping.Wrap };
@@ -3744,21 +3927,138 @@ namespace NinjaTrader.NinjaScript.AddOns
                 clickResult.Foreground = Grey;
                 RefreshNext();
             }, "Puts the row you selected in the table below first in line, for one trade."));
+            row.Children.Add(Btn("Try the alert", (s, e) => ShowPopup(null), "Shows the pop-up and plays the BUY sound, so you can set the volume and drag the window where you want it. Sends nothing."));
             clickResult = new TextBlock { FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(6, 9, 4, 4) };
             row.Children.Add(clickResult);
-            foreach (UIElement x in new UIElement[] { nextTitle, nextTrade, nextInfo, nextAfter, row }) mid.Children.Add(x);
-            var card = new Border { Child = mid, Background = CardBg, BorderBrush = Blue, BorderThickness = new Thickness(0, 0, 0, 3), CornerRadius = new CornerRadius(4), Margin = new Thickness(4) };
+            foreach (UIElement x in new UIElement[] { signalText, nextTitle, nextTrade, nextInfo, nextAfter, row }) mid.Children.Add(x);
+            var card = tradeCard = new Border { Child = mid, Background = CardBg, BorderBrush = Blue, BorderThickness = new Thickness(0, 0, 0, 3), CornerRadius = new CornerRadius(4), Margin = new Thickness(4) };
             Grid.SetColumn(card, 1);
             g.Children.Add(left); g.Children.Add(card); g.Children.Add(right);
             return g;
         }
 
-        void TradeClick(int dir)
+        string TradeClick(int dir, int alertId = 0)
         {
-            string msg = PXEngine.I.ManualTrade(dir, shown);
+            // the main button belongs to the signal it was lit for
+            if (alertId == 0 && seen != null && seen.Dir == dir) alertId = seen.Id;
+            string msg = PXEngine.I.ManualTrade(dir, shown, alertId);
             clickResult.Text = DateTime.Now.ToString("HH:mm:ss") + "  " + msg;
             clickResult.Foreground = msg.StartsWith("Nothing sent") ? Red : Green;
             RefreshNext();
+            return msg;
+        }
+
+        // ---------------- signal alert: runs 4 times a second, does nothing while there is no signal
+        void WatchAlert()
+        {
+            PXAlert a = PXEngine.I.Alert;
+            int id = a == null ? 0 : a.Id, was = seen == null ? 0 : seen.Id;
+            if (id != was)
+            {
+                seen = a;
+                if (popup != null && !popSample && popClose == DateTime.MaxValue) ClosePopup();
+                Refresh();
+                if (a != null && Interlocked.Exchange(ref popupFor, a.Id) != a.Id)
+                {
+                    if (PXStore.B("SignalPopup", true)) ShowPopup(a); else if (PXStore.B("SignalSound", true)) Beep(a.Dir);
+                }
+            }
+            if (a != null)
+            {
+                bool on = DateTime.Now.Millisecond < 500;
+                Button lit = a.Dir > 0 ? buyBtn : sellBtn;
+                lit.Content = a.Side + "\n" + Left(a);
+                if (lit.IsEnabled) lit.Opacity = on ? 1 : 0.6;
+                double mv = PXEngine.I.AlertMove(a);
+                string text = a.Side + " signal" + (a.Note.Length > 0 ? " (" + a.Note + ")" : "") + ": press " + a.Side + " within " + Left(a) + "." + (a.IsTest ? " Placeholder rule, sim only." : "") +
+                    " Price since the signal: " + (Math.Abs(mv) < 0.01 ? "the same" : Math.Abs(mv).ToString("0.##") + " points " + (mv > 0 ? "worse" : "better")) + ".";
+                signalText.Text = text;
+                if (popup != null && !popSample) popInfo.Text = text;
+            }
+            if (popup != null)
+            {
+                // half a second of delay, so a click meant for the window underneath cannot place a trade
+                bool ready = (DateTime.Now - popSince).TotalMilliseconds > 700;
+                popBtn.IsEnabled = popClose == DateTime.MaxValue && ready && (popSample || (a != null && (a.Dir > 0 ? buyBtn : sellBtn).IsEnabled));
+                popBtn.Opacity = popBtn.IsEnabled ? 1 : 0.4;
+                if (DateTime.Now >= popClose) ClosePopup();
+            }
+        }
+
+        static string Left(PXAlert a) { return (a.SecondsLeft / 60) + ":" + (a.SecondsLeft % 60).ToString("00"); }
+
+        // a = null shows a sample that sends nothing.
+        void ShowPopup(PXAlert a)
+        {
+            ClosePopup();
+            popSample = a == null; popSince = DateTime.Now; popClose = DateTime.MaxValue;
+            int dir = a == null ? 1 : a.Dir;
+            System.Windows.Media.Brush col = dir > 0 ? Green : Red;
+            var sp = new StackPanel { Margin = new Thickness(14, 10, 14, 12) };
+            popHead = new TextBlock { FontSize = 22, FontWeight = FontWeights.Bold, Foreground = col, Text = (dir > 0 ? "BUY" : "SELL") + " signal" + (popSample ? " (sample)" : "") };
+            popTrade = new TextBlock { FontSize = 14, FontWeight = FontWeights.Bold, Foreground = Ink, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 2) };
+            popInfo = new TextBlock { Foreground = Grey, TextWrapping = TextWrapping.Wrap };
+            popResult = new TextBlock { FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+            popBtn = BigBtn(dir > 0 ? "BUY" : "SELL", col, (s, e) => PopupClick(dir, a), null);
+            popBtn.Width = double.NaN; popBtn.MinHeight = 80; popBtn.Margin = new Thickness(0, 8, 0, 4); popBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            popNo = Btn(popSample ? "Close" : "Not this one", (s, e) => { if (a != null) PXEngine.I.DismissAlert(a.Id); ClosePopup(); Refresh(); }, null);
+            popNo.Focusable = false;
+            if (popSample)
+            {
+                popTrade.Text = "The account, size, stop, target and risk stand here.";
+                popInfo.Text = "Drag this window where you want it; it stays there until you close U7. The button sends nothing in this sample.";
+            }
+            foreach (UIElement x in new UIElement[] { popHead, popTrade, popInfo, popBtn, popNo, popResult }) sp.Children.Add(x);
+            var frame = new Border { Child = sp, Background = CardBg, BorderBrush = col, BorderThickness = new Thickness(4) };
+            // ShowActivated = false: the keyboard stays with the window you are working in
+            popup = new Window { Title = "U7 signal", Content = frame, Width = 380, SizeToContent = SizeToContent.Height, WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
+                Topmost = true, ShowActivated = false, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
+            Window w = popup;
+            w.Left = popAt.HasValue ? popAt.Value.X : SystemParameters.WorkArea.Right - 400;
+            w.Top = popAt.HasValue ? popAt.Value.Y : SystemParameters.WorkArea.Bottom - 340;
+            frame.MouseLeftButtonDown += (s, e) => { try { w.DragMove(); popAt = new Point(w.Left, w.Top); } catch { } };
+            if (!popSample) RefreshNext();
+            w.Show();
+            if (popSample || PXStore.B("SignalSound", true)) Beep(dir);
+        }
+
+        void PopupClick(int dir, PXAlert a)
+        {
+            if (a == null) { popResult.Text = "Sample: nothing was sent."; popResult.Foreground = Green; popClose = DateTime.Now.AddSeconds(3); return; }
+            popClose = DateTime.Now.AddSeconds(5);       // from here on the pop-up keeps showing the trade you clicked
+            string msg = TradeClick(dir, a.Id);
+            bool sent = !msg.StartsWith("Nothing sent");
+            popResult.Text = msg; popResult.Foreground = sent ? Green : Red;
+            if (sent || PXEngine.I.Alert == null) { popBtn.IsEnabled = false; popNo.Visibility = Visibility.Collapsed; }
+            else popClose = DateTime.MaxValue;           // the signal still waits: you can try again
+        }
+
+        void ClosePopup()
+        {
+            Window w = popup; popup = null; popClose = DateTime.MaxValue;
+            if (w != null) try { w.Close(); } catch { }
+        }
+
+        // Rising notes = BUY, falling notes = SELL. Made here, so no sound file is needed.
+        static System.Media.SoundPlayer player;
+        static void Beep(int dir)
+        {
+            try
+            {
+                const int rate = 22050, note = rate / 6;
+                double[] hz = dir > 0 ? new[] { 523.0, 784, 0, 523, 784 } : new[] { 784.0, 523, 0, 784, 523 };
+                var ms = new MemoryStream(); var w = new BinaryWriter(ms);
+                int bytes = hz.Length * note * 2;
+                w.Write(new[] { 'R', 'I', 'F', 'F' }); w.Write(36 + bytes); w.Write(new[] { 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ' });
+                w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(rate); w.Write(rate * 2); w.Write((short)2); w.Write((short)16);
+                w.Write(new[] { 'd', 'a', 't', 'a' }); w.Write(bytes);
+                foreach (double f in hz)
+                    for (int k = 0; k < note; k++) w.Write((short)(12000 * Math.Min(1, Math.Min(k, note - k) / 300.0) * Math.Sin(2 * Math.PI * f * k / rate)));
+                w.Flush(); ms.Position = 0;
+                player = new System.Media.SoundPlayer(ms);
+                player.Play();
+            }
+            catch (Exception ex) { PXStore.Log("engine", "sound " + ex.Message); }
         }
 
         void RefreshNext()
@@ -3767,12 +4067,20 @@ namespace NinjaTrader.NinjaScript.AddOns
             PXNext n = PXEngine.I.Next();
             shown = n;
             bool has = n.Account.Length > 0, ok = has && n.Block.Length == 0;
-            buyBtn.IsEnabled = ok && n.BuyBlock.Length == 0; sellBtn.IsEnabled = ok && n.SellBlock.Length == 0;
+            PXAlert al = PXEngine.I.Alert;
+            int want = al == null ? 0 : al.Dir;          // while a signal waits, only its side can be pressed
+            buyBtn.IsEnabled = ok && n.BuyBlock.Length == 0 && want >= 0; sellBtn.IsEnabled = ok && n.SellBlock.Length == 0 && want <= 0;
+            if (want <= 0) buyBtn.Content = "BUY";
+            if (want >= 0) sellBtn.Content = "SELL";
+            tradeCard.BorderBrush = want > 0 ? Green : want < 0 ? Red : Blue; tradeCard.BorderThickness = want != 0 ? new Thickness(4) : new Thickness(0, 0, 0, 3);
+            signalText.Foreground = want > 0 ? Green : want < 0 ? Red : Grey; signalText.FontWeight = want != 0 ? FontWeights.Bold : FontWeights.Normal; signalText.FontSize = want != 0 ? 16 : 13;
+            if (want == 0) signalText.Text = PXEngine.I.AlertLine();
             buyBtn.Opacity = buyBtn.IsEnabled ? 1 : 0.35; sellBtn.Opacity = sellBtn.IsEnabled ? 1 : 0.35;
             buyWhy.Text = ok && n.BuyBlock.Length > 0 ? "Would hedge: " + n.BuyBlock : ""; sellWhy.Text = ok && n.SellBlock.Length > 0 ? "Would hedge: " + n.SellBlock : "";
             skipBtn.IsEnabled = has && n.Ready > 1;
             nextTitle.Text = has ? "Next up: " + n.Account + "   (" + n.Firm + ", " + n.State + ")" + (n.Picked ? "   picked by you" : "") : "Next up: nobody";
             nextTrade.Text = has ? n.Qty + " MNQ   stop " + n.StopPts + " pts   target " + n.TgtPts + " pts   risk $" + n.Risk.ToString("N0") + " to make $" + n.Win.ToString("N0") + "   (RR " + n.Rr + ")" : "";
+            if (popup != null && !popSample && popClose == DateTime.MaxValue) popTrade.Text = ok ? n.Account + "   (" + n.Firm + ", " + n.State + ")\n" + nextTrade.Text : n.Block;
             nextInfo.Text = n.Block.Length > 0 ? n.Block : n.Stage + ": " + n.Why + ". Room to the drawdown floor $" + n.Buffer.ToString("N0") + (n.Note.Length > 0 ? ". " + n.Note : "") + ".";
             nextInfo.Foreground = n.Block.Length > 0 ? Red : Grey;
             nextInfo.ToolTip = has ? "Rule used: " + n.Rule : null;
@@ -4329,7 +4637,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             g.Columns.Add(info);
             g.RowHeight = double.NaN;
             var view = new System.Windows.Data.ListCollectionView(settings);
-            bool auto = PXEngine.IsAuto;
+            bool auto = PXEngine.IsAuto || PXEngine.AlertRule == "FairValue";
             view.Filter = o => { string gr = ((PXSetting)o).Group; return !gr.StartsWith("9") && (auto || !gr.StartsWith("6")); };
             view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription("Group"));
             string xaml = "<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
@@ -4373,7 +4681,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 sdock.Children.Add(stop);
                 sg.ItemsSource = sessionRows;
                 sdock.Children.Add(sg);
-                var sexp = new Expander { Header = "Sessions of the automatic signals", Content = sdock, Margin = new Thickness(4) };
+                var sexp = new Expander { Header = "Sessions of the FairValue signals", Content = sdock, Margin = new Thickness(4) };
                 DockPanel.SetDock(sexp, Dock.Bottom);
                 main.Children.Add(sexp);
             }
@@ -4531,9 +4839,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else if (e.Paused) { head = "PAUSED"; sub = e.PauseReason + ". Open trades keep their stop and target."; }
                 else if (level == 2) { head = "PROBLEM"; sub = "See the red lines under Health checks."; }
                 else if (level == 1) { head = (PXEngine.IsAuto ? "RUNNING" : "READY") + " - with warnings"; sub = "See the orange lines under Health checks."; }
-                else { head = PXEngine.IsAuto ? "RUNNING - automatic signals on" : "READY - waiting for your click"; sub = "All checks fine."; }
+                else { head = PXEngine.IsAuto ? "RUNNING - automatic signals on" : PXEngine.AlertRule == "Off" ? "READY - waiting for your click" : "READY - watching for a signal"; sub = "All checks fine."; }
                 bool closed = e.Running && !e.Paused && level < 2 && !PXEngine.IsAuto && shown != null && shown.Block.Length > 0;
                 if (closed) { head = "ON - no trade possible right now"; sub = shown.Block; }
+                PXAlert al = e.Alert;
+                if (al != null && !closed && level < 2) { head = al.Side + " SIGNAL - press " + al.Side; sub = al.IsTest ? "Placeholder rule: for practice on sim, it has no edge." : "Rule: " + al.Rule + " " + al.Note; }
                 bannerText.Text = head;
                 bannerSub.Text = sub + "     " + DateTime.Now.ToString("HH:mm:ss");
                 banner.Background = !e.Running ? Grey : e.Paused || level == 2 ? Red : level == 1 || closed ? Orange : Green;

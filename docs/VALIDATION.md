@@ -1,4 +1,4 @@
-# U7 v15 - how to check it (sim accounts only)
+# U7 v16 - how to check it (sim accounts only)
 
 Tick each box. If one fails, send the matching file from `Documents\NinjaTrader 8\U7\logs\` and a screenshot.
 Times are New York time.
@@ -17,8 +17,16 @@ Times are New York time.
 - [ ] The next account is up. Double-click BUY: only one trade.
 - [ ] With one account long, SELL is off for another account at the same firm, and says why.
 - [ ] Skip, and Use the selected account, change who is next.
-- [ ] Trades.csv: the trade has Strategy = Manual. Health checks: "Your trades: 1".
+- [ ] Trades.csv: a click without a signal has Strategy = Manual, one on a test signal Placeholder. Health checks: "Your trades: 1".
 - [ ] A trade left open is closed at 15:55, and BUY and SELL are off until 18:00.
+
+## Signal alerts
+- [ ] Try the alert: the pop-up appears bottom right with a rising sound. Drag it; the next one opens in the same place.
+- [ ] Type in another program while an alert appears: your typing is not interrupted.
+- [ ] Market open, SignalRule = Placeholder: a signal comes within about an hour. The matching button flashes and counts down,
+      the other one is off. No order exists until you click.
+- [ ] Click in the pop-up: one trade on the account shown, then the pop-up closes by itself.
+- [ ] Leave one alone: gone after 2 minutes, no trade, "missed" in Signals.csv. *Not this one* gives "passed by you".
 
 ## Optimizer
 - [ ] Risk & RR: pick a plan, run it. It finishes, and the rest of U7 keeps working meanwhile.

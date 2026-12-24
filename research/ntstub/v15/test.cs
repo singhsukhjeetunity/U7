@@ -1,4 +1,4 @@
-// Tests of the v15 logic without NinjaTrader. Run with research/ntstub/v15/run.sh
+// Tests of the v15 and v16 logic without NinjaTrader. Run with research/ntstub/v15/run.sh
 using System; using System.IO; using System.Linq; using System.Collections.Generic; using NinjaTrader.Cbi; using NinjaTrader.Data; using NinjaTrader.NinjaScript.AddOns;
 public static class T {
   static int bad, n;
@@ -55,6 +55,52 @@ public static class T {
     int left = lu.Sent.Count + tp.Sent.Count; Ok("no order was ever sent without a click", left == 0, left);
   }
 
+  // signals: U7 tells you to press, and never sends anything by itself
+  static void Alerts() {
+    PXStore.Accounts.Clear(); PXStore.Trades.Clear(); Account.All.Clear();
+    var a1 = Acc("A1", 25000); var a2 = Acc("A2", 25000);
+    var r1 = Row("A1", "FundedNext Rapid Pro 25K", 25, "Eval", 1); var r2 = Row("A2", "TPT Intraday 25K", 25, "Eval", 2); r1.MaxTradesPerDay = 0; r2.MaxTradesPerDay = 0;
+    Set("FlattenTime", "235959"); Set("SignalHours", "00:00-23:59"); Set("SignalValidSec", "120"); Set("ManualClickGapSec", "0");
+    string sig = Path.Combine(PXStore.Dir, "Signals.csv");
+    var e = PXEngine.I; e.Start(); var b = BarsRequest.Last.Bars; var px = new List<double>(); for (int i = 0; i < 100; i++) px.Add(25000 - i);
+    b.C = i => px[Math.Min(i, px.Count - 1)]; b.Count = px.Count; BarsRequest.Last.Tick(); System.Threading.Thread.Sleep(3300);
+    Action<double> bar = v => { px.Insert(px.Count - 1, v); b.Count = px.Count; BarsRequest.Last.Tick(); };
+    Action<int> cross = d => { int g = 0; int id = PXEngine.I.AlertsToday; while (PXEngine.I.AlertsToday == id && g++ < 80) bar(px[px.Count - 2] + 3 * d); };
+    Ok("falling market: no signal yet", e.Running && e.Alert == null, e.Status);
+    cross(1); PXAlert s = e.Alert; Ok("averages cross up: BUY signal waits, nothing sent", s != null && s.Dir == 1 && s.SecondsLeft > 100 && a1.Sent.Count + a2.Sent.Count == 0, s == null ? "none" : s.Side + " " + s.SecondsLeft);
+    string m = e.ManualTrade(-1, e.Next()); Ok("SELL is refused while the signal says BUY", m.StartsWith("Nothing sent") && a1.Sent.Count == 0, m);
+    m = e.ManualTrade(1, e.Next(), s.Id + 5); Ok("a button of another signal sends nothing", m.Contains("ended") && a1.Sent.Count == 0, m);
+    m = e.ManualTrade(1, e.Next(), s.Id); Ok("the click takes it, on one account", a1.Sent.Count == 1 && a2.Sent.Count == 0 && e.Alert == null && e.AlertsTaken == 1, m);
+    m = e.ManualTrade(1, e.Next(), s.Id); Ok("the same signal cannot be used twice", m.Contains("ended") && a2.Sent.Count == 0, m);
+    Fill(a1, px[px.Count - 1]); var a3 = Acc("A3", 25000); var r3 = Row("A3", "FundedNext Rapid Pro 25K", 25, "Eval", 1); r3.MaxTradesPerDay = 0; e.Reload(); System.Threading.Thread.Sleep(3300);
+    Ok("A3 (same firm as A1) is next, and may only buy while A1 is long", e.Next().Account == "A3" && e.Next().SellBlock.Length > 0, e.Next().Account);
+    cross(-1); s = e.Alert; Ok("SELL signal: A3 would hedge, so U7 brings up A2", s != null && s.Dir == -1 && e.Next().Account == "A2" && e.Next().SellBlock == "", e.Next().Account);
+    // close A1: placeholder trades stay out of the statistics
+    a1.Positions.Clear(); a1.Realized = -50; var st = a1.Sent.First(o => o.Name == "PB-stop"); st.OrderState = OrderState.Filled; a1.Fire(st);
+    var tr = PXStore.Trades.LastOrDefault(); Ok("placeholder trade is labelled and not in your statistics", tr != null && tr.Strategy == "Placeholder" && PXStats.ManualLine().Contains("none"), tr == null ? "none" : tr.Strategy);
+    if (e.Alert == null) cross(1); s = e.Alert; e.DismissAlert(s.Id); Ok("not this one: gone, normal clicking is back", e.Alert == null && e.Next().Block == "", e.Next().Block);
+    Set("SignalValidSec", "5"); int c0 = e.AlertsToday, ms = e.AlertsMissed; while (e.AlertsToday == c0) { cross(1); if (e.AlertsToday == c0) cross(-1); } s = e.Alert; System.Threading.Thread.Sleep(8500);
+    Ok("not clicked in time: counts as missed", s != null && e.Alert == null && e.AlertsMissed == ms + 1, e.AlertLine());
+    m = e.ManualTrade(s.Dir, e.Next(), s.Id); Ok("late click on an old signal sends nothing", m.Contains("ended"), m);
+    Set("SignalHours", "18:00-18:01"); int c1 = e.AlertsToday; for (int i = 0; i < 40; i++) bar(px[px.Count - 2] + 4); for (int i = 0; i < 40; i++) bar(px[px.Count - 2] - 4); Ok("outside SignalHours: silent", e.AlertsToday == c1);
+    Set("SignalHours", "junk"); int lv; Ok("unreadable SignalHours gives a warning", e.Health(out lv).Any(x => x.StartsWith("WARN") && x.Contains("SignalHours")));
+    Set("SignalHours", "00:00-23:59"); Set("SignalRule", "Off"); for (int i = 0; i < 40; i++) bar(px[px.Count - 2] + 4); for (int i = 0; i < 40; i++) bar(px[px.Count - 2] - 4); Ok("rule Off: silent", e.AlertsToday == c1);
+    // many bars at once after a data gap
+    Set("SignalRule", "Placeholder"); for (int i = 0; i < 60; i++) px.Insert(px.Count - 1, px[px.Count - 2] + 4); b.Count = px.Count; BarsRequest.Last.Tick(); Ok("old bars after a data gap give no signal", e.AlertsToday == c1, e.AlertsToday - c1);
+    e.Stop(); var log = File.ReadAllLines(sig); Ok("every signal is in Signals.csv with its result", log.Length == 1 + c1 && log.Any(x => x.Contains(",taken,")) && log.Any(x => x.Contains(",missed,")) && log.Any(x => x.Contains("passed by you")) && log.All(x => x.Split(',').Length == 9), log.Length - 1 + " lines, " + c1 + " signals");
+    int entries = a1.Sent.Concat(a2.Sent).Concat(a3.Sent).Count(o => o.Name == "PB-entry"); Ok("orders sent = clicks", entries == 1, entries);
+
+    // the FairValue rule as an alert: 9:30 fair price, first candle up, then a strong break upwards
+    Set("SignalRule", "FairValue"); Set("SignalValidSec", "120"); TimeZoneInfo keep = NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo;
+    try { NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"); } catch { }
+    e.Start(); b = BarsRequest.Last.Bars; var t0 = new DateTime(2026, 12, 21, 9, 0, 0); var q = new List<double>(); for (int i = 0; i < 30; i++) q.Add(25000 + i % 2); q.Add(25000); q.Add(25003);
+    b.T = i => t0.AddMinutes(i); b.C = i => q[Math.Min(i, q.Count - 1)]; b.O = i => i == 0 ? 25000 : q[Math.Min(i, q.Count) - 1]; b.Count = q.Count + 1; 
+    int sent0 = a1.Sent.Count + a2.Sent.Count; BarsRequest.Last.Tick(); bool quiet = e.Alert == null; q.Add(25040); b.Count = q.Count + 1; BarsRequest.Last.Tick();
+    Ok("FairValue rule: BUY signal, nothing sent", quiet && e.Alert != null && e.Alert.Dir == 1 && e.Alert.Note.StartsWith("NY") && a1.Sent.Count + a2.Sent.Count == sent0, e.LastSignal);
+    m = e.ManualTrade(1, e.Next(), e.Alert == null ? 1 : e.Alert.Id); Ok("its click counts as a trade of yours", m.StartsWith("BUY sent"), m);
+    e.Stop(); NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = keep;
+  }
+
   static void Rules() {
     var f = PXStore.FindFirm("Apex Intraday 50K"); var a = new PXAccount { Account = "R", Firm = f.Firm, SizeK = 50, State = "Eval", StartBalance = 50000 };
     Ok("Apex eval floor climbs past start (locks at the target)", PXRisk.Floor(a, f, 52900) == 50900 && PXRisk.Floor(a, f, 56000) == 53000, PXRisk.Floor(a, f, 52900));
@@ -106,7 +152,7 @@ public static class T {
 
   public static void Main(string[] a) {
     NinjaTrader.Core.Globals.UserDataDir = a[1]; NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = TimeZoneInfo.Local; PXStore.LoadOnce();
-    if (a[0] == "logic") { Engine(); Rules(); Parity(); }
+    if (a[0] == "logic") { Engine(); Alerts(); Rules(); Parity(); }
     if (a[0] == "opt") Optimize(a[2], double.Parse(a[3], System.Globalization.CultureInfo.InvariantCulture), a.Length > 4);
     if (a[0] == "migrate") {
       Ok("old data copied first", File.Exists(Path.Combine(a[1], "U7-before-v15", "Settings.csv")));

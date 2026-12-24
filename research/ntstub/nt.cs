@@ -30,7 +30,8 @@ namespace NinjaTrader.Data {
  public class TradingHours {}
  public enum BarsPeriodType { Minute }
  public class BarsPeriod { public BarsPeriodType BarsPeriodType; public int Value; }
- public class Bars { public int Count=3; public DateTime GetTime(int i){return DateTime.Now;} public double GetOpen(int i){return 25000;} public double GetHigh(int i){return 25000;} public double GetLow(int i){return 25000;} public double GetClose(int i){return 25000;} }
+ public class Bars { public int Count=3; public Func<int,DateTime> T; public Func<int,double> O, C;   // T, O, C: test prices, else a flat market now
+   public DateTime GetTime(int i){return T==null?DateTime.Now:T(i);} public double GetOpen(int i){return O==null?GetClose(i):O(i);} public double GetClose(int i){return C==null?25000:C(i);} public double GetHigh(int i){return Math.Max(GetOpen(i),GetClose(i));} public double GetLow(int i){return Math.Min(GetOpen(i),GetClose(i));} }
  public class BarsUpdateEventArgs : EventArgs {}
  public class BarsRequest : IDisposable { public static BarsRequest Last; public BarsRequest(NinjaTrader.Cbi.Instrument i, int n){Last=this;} public BarsPeriod BarsPeriod; public TradingHours TradingHours; public Bars Bars=new Bars(); public void Tick(){ if(Update!=null) Update(this,new BarsUpdateEventArgs()); }
    public event EventHandler<BarsUpdateEventArgs> Update; public void Request(Action<BarsRequest, NinjaTrader.Cbi.ErrorCode, string> cb){ cb(this, NinjaTrader.Cbi.ErrorCode.NoError, ""); } public void Dispose(){} }

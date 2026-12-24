@@ -1,4 +1,4 @@
-# U7 v15 - install and use
+# U7 v16 - install and use
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -9,7 +9,7 @@ payouts and to-dos.
 2. Copy `addon/U7AddOn.cs` to `Documents\NinjaTrader 8\bin\Custom\AddOns\` (replace the old one), then compile (F5).
 3. Restart NinjaTrader. Control Center > New > U7.
 
-On its first start v15 copies your whole data folder to `Documents\NinjaTrader 8\U7-before-v15`. To go back: put the old
+If you come from a version before v15, the first start copies your whole data folder to `Documents\NinjaTrader 8\U7-before-v15`. To go back: put the old
 .cs file back, compile, and rename that folder to `U7`. Data must come from v13.2 or newer.
 
 ## Trading
@@ -76,6 +76,21 @@ thousands of accounts under that plan's rules, with U7's own sizing, and suggest
   new trades (AutoPause setting).
 - Log every fee and payout in the Ledger, or Goals and the plan are wrong.
 
+## Signals: U7 tells you when to press
+In Manual mode U7 checks a rule on every closed 1-minute bar (setting SignalRule). On a signal:
+- a rising sound (BUY) or a falling one (SELL), and a small window on top of your other windows with the account, size,
+  stop, target, risk and one button. One click there places the trade. It never takes the keyboard focus.
+- on the Dashboard the right button flashes and counts down. The other side is off until you click, pass or run out of time.
+- *Not this one* passes on it. After 120 seconds (SignalValidSec) it counts as missed.
+- If the first account in line would hedge, U7 brings up the first one that may take that side.
+- One signal is one trade on one account. U7 still sends nothing without your click.
+
+**The Placeholder rule has no edge.** It is a 9 / 21 average cross, about 16 signals a day between 9:30 and 15:30, and only
+there to try the alerts on sim. Its trades have Strategy = Placeholder and stay out of your statistics. The real rule goes
+into `PXEngine.RuleSignal`. SignalRule = FairValue uses U7's NY open rule instead; Off = no signals.
+Signals.csv lists every signal, what became of it, how many seconds you took and the price at that moment.
+The U7 window must stay open (minimised is fine). *Try the alert* shows a sample at any time, also with the market closed.
+
 ## Automatic signals (off)
 Settings > Strategy = FairValue switches U7's own NY open signals on, for firms marked Allowed only. Then Stop, Start and
 reopen the window to see its settings and sessions.
@@ -88,7 +103,7 @@ reopen the window to see its settings and sessions.
 - Contract roll: the banner warns 5 days before. Change Instrument, Save & apply, Stop, Start.
 
 ## Files (`Documents\NinjaTrader 8\U7\`)
-Accounts, Firms, RiskRules, Goals, Sessions, Settings, Ledger, Todo and Trades (.csv), `logs\<account>.log`, `state\`.
+Accounts, Firms, RiskRules, Goals, Sessions, Settings, Ledger, Todo, Trades and Signals (.csv), `logs\<account>.log`, `state\`.
 In Trades.csv your clicks have Strategy = Manual.
 
 ## Known limits
@@ -97,6 +112,7 @@ In Trades.csv your clicks have Strategy = Manual.
   data move) and `check_window.sh` (type check of the whole file, window included).
 
 ## History
+- v16: signal alerts (SignalRule, sound, pop-up, countdown, Signals.csv). Still nothing is sent without a click.
 - v15: button trading, Next up panel, Manual only firms, new firm list, optimizer, manual trades in the stats. Removed:
   Practice signals, Parallel and Sequential modes, Test buttons, the unused calculator, the Risk preview tab (now at the
   bottom of Risk & RR).
