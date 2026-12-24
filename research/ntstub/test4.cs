@@ -9,7 +9,7 @@ public static class T4 {
   }
   public static void Main() {
     NinjaTrader.Core.Globals.UserDataDir = "/tmp/stub/ud10"; PXStore.LoadOnce();
-    PXFirm lf = PXStore.FindFirm("Lucid Flex 25K"), ts = PXStore.FindFirm("Tradeify Select Flex 25K"), tg = PXStore.FindFirm("Tradeify Growth 25K");
+    PXFirm lf = PXStore.FindFirm("Lucid Flex 25K"), ts = PXStore.FindFirm("Tradeify Select Flex 25K"), tg = PXStore.FindFirm("Tradeify Growth Gauntlet 25K");
     Console.WriteLine("Lucid Flex eval rule " + lf.EvalConsistencyPct + "% min days " + lf.EvalMinDays + "; Tradeify Select " + ts.EvalConsistencyPct + "%/" + ts.EvalMinDays);
     Case("Lucid 1 day +1400 (like Sim102)", lf, 26400, true, 1400);
     Case("Lucid 3 days 450/450/400", lf, 26300, true, 450, 450, 400);

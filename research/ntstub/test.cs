@@ -2,7 +2,7 @@ using System; using NinjaTrader.NinjaScript.AddOns;
 public static class T {
   static void Show(string label, PXAccount a, double eq, double floor) {
     PXFirm f = PXStore.FindFirm(a.Firm);
-    PXPlan p = PXRisk.Plan(a, f, eq, floor, eq, 2.0, 0);
+    PXPlan p = PXRisk.Plan(a, f, eq, floor, eq, 2.0);
     Console.WriteLine(label.PadRight(34) + p.Stage.PadRight(22) + " | " + p.Short() + " | " + p.Why + (p.Note.Length>0? " | "+p.Note:""));
   }
   public static void Main() {

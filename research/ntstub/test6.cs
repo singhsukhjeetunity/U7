@@ -13,7 +13,7 @@ public static class T6 { public static void Main() {
   var ft = PXStore.FindFirm("FTMO Pro 50K"); var fa = new PXAccount{Account="G",Firm=ft.Firm,SizeK=50,State="Eval",StartBalance=50000};
   Console.WriteLine("FTMO Pro 50K peak 54000 floor "+PXRisk.Floor(fa,ft,54000)+" (locks at 50000)");
   Console.WriteLine("Lucid Flex 25K scaling: eod +500 -> "+PXRisk.ScaledMax(lf,500)+", +1000 -> "+PXRisk.ScaledMax(lf,1000));
-  var p0 = PXRisk.Plan(new PXAccount{Account="H",Firm=lf.Firm,SizeK=25,State="Funded",StartBalance=25000}, lf, 25000, 24000, 25000, 2, 0);
+  var p0 = PXRisk.Plan(new PXAccount{Account="H",Firm=lf.Firm,SizeK=25,State="Funded",StartBalance=25000}, lf, 25000, 24000, 25000, 2);
   Console.WriteLine("Funded fresh plan: "+p0.Qty+" | "+p0.Note);
   var mr = PXStore.FindFirm("MFFU Rapid 25K");
   var fm = new PXAccount{Account="M",Firm=mr.Firm,SizeK=25,State="Funded",StartBalance=25000};

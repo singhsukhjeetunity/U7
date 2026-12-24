@@ -1,223 +1,104 @@
-# U7 add-on v13.1 - install and use (formerly PropBot)
+# U7 v15 - install and use
 
-## What changed in v13.1 (hedge guard)
-- Firms ban holding long on one of your accounts and short on another at the same time (checked 2026-12-22 on
-  Lucid, MyFundedFutures, FundedNext Futures and TradeDay help pages; Lucid also bans it across different firms
-  and across correlated products such as NQ and ES).
-- Before every entry (signals and Test buttons) U7 lists what every Accounts-tab account holds or is entering:
-  open positions (partial fills included), working Buy/SellShort orders in a product group the account is flat in,
-  and U7 entries sent but not yet filled. If the new entry would be the opposite side in the same product group,
-  that account is skipped: in Overlap/Sequential the signal goes to the next account by priority, in Parallel the
-  account sits that signal out. Log line: `SKIP hedge guard: wants Short MNQ at MFFU, but M1 (MFFU) has open 3 MNQ Long [EQUITY]`.
-  The Health panel counts hedge-guard skips today.
-- Settings (4 Safety): `HedgeGuard` = Firm (default: same company, so Lucid Flex and Lucid Pro count as one firm),
-  All (any of your accounts) or Off. `HedgeCrossFirm` = Lucid (companies whose rules also ban hedging against your
-  accounts at other firms; with HedgeGuard=Firm, an entry is checked against every firm when either side is one of them).
-- Product groups: equities (NQ MNQ ES MES YM MYM RTY M2K), metals, energies, rates, FX, crypto, grains. A firm row
-  with no Company uses its Firm name.
-- Sim check: two Sim accounts on the same firm, Test LONG on one, then Test SHORT on the other: the second must say
-  "No trade" and its log must show `SKIP hedge guard`. Logic tests: `research/ntstub/hedge/` (21 scenarios).
-
-## v13.5 (2026-12-23) - accounts showing "ready" while a trade is still open
-- Positions and orders are matched by contract, not by name text, so "MNQ MAR27" and "MNQ 03-27" are the same contract
-  (an exact name match could miss an open position, and U7 then took the trade as closed after 10 seconds).
-- A trade is only taken as closed after two checks in a row (3 s apart) see the account flat with no U7 stop or target
-  still working (five checks if one still is). The log line says what was seen.
-- An open position with a stop on a "ready" account is taken back as it is, with no new orders: it shows IN TRADE and is
-  closed at PracticeFlatten (15:55) like other adopted trades. Log: `TAKEN BACK`, plus a To-Do item.
-- Health warns when NinjaTrader shows an open position that U7 is not tracking.
-- Trades that day may show in the trade log as closed early with P&L 0; leave them out when judging results.
-
-## v13.4 (2026-12-23) - edge check
-- ExpectedWinRate is now "auto" (old built-in 0.52 is switched over): the expected win rate comes from each trade's
-  RR and ExpectedEdgeR (default +0.10R), e.g. 31% at RR 2.5. With 0.52 the edge check expected about +0.82R a trade
-  and would have paused a healthy strategy after 30-40 trades. You can still type a fixed rate.
-- The edge check only counts FairValue trades (Practice, Test and adopted trades are left out).
-
-## v13.3 (2026-12-23) - firm rules checked on the firms' own sites
-- Firm rows corrected (applied to saved data only where a value is still the old built-in one, so your edits stay):
-  MFFU payout buffers and Rapid contract limits, MFFU Builder 150K cap 3,500, FTMO Growth 100K/150K drawdown
-  3,000/4,500, Lucid Pro has no eval consistency rule, eval prices for Tradeify, FundedNext and FTMO.
-  New rows: MFFU Rapid EOD 25K/50K, Tradeify Growth Gauntlet 25K-150K.
-- Tradeify rows are now Automation = Banned: Tradeify allows a bot only if it runs at Tradeify alone. Set them back
-  to Allowed on the Firms tab if you test or run Tradeify on its own.
-- New Firms columns: "Floor locks at initial + $" (100 at Lucid/Tradeify/MFFU/FundedNext, 0 at FTMO),
-  "Payout locks floor" (Lucid Flex, FundedNext Flex, MFFU Pro/Builder: floor sits at the lock level from the first
-  payout), "Funded drawdown type" (MFFU Rapid: intraday trailing when funded), "Funded size scaling"
-  (Lucid Flex 25K: 10 micros, 20 from $1,000 end-of-day profit; Tradeify Select 25K/50K too).
-- Payout buffer is measured from the initial balance (it is an absolute balance at the firms), not from the
-  balance after the last payout. "REQUEST PAYOUT" also needs the withdrawable amount to reach the firm minimum.
-- Health warns when more accounts are enabled at a firm than it allows (Lucid 10 total / 5 funded, Tradeify 5
-  funded, MFFU 10 evals / 5 funded, FundedNext 5 funded, FTMO 3 funded).
-- Not handled by the add-on (do it by hand): MFFU Rapid / Rapid EOD funded accounts may not trade Tier 1 news.
-
-## v13.2 (2026-12-23) - audit before the holiday test
-- Holiday calendar (Settings: MarketClosures, CME Globex equity futures, New York time): Dec 24 early close 13:15,
-  Dec 25 closed, Dec 31 no evening session, Jan 1 closed, and the 2027 holidays. On an early close or holiday halt,
-  every open trade is closed 5 minutes before it and practice signals stop 20 minutes before. The status light
-  knows the market is shut, so it does not go red on holidays.
-- Order rejections are now watched: a rejected entry frees the account at once; a rejected stop or target closes
-  the position (it would otherwise be unprotected).
-- The bracket guard leaves an account alone while it is being closed (KILL, pass, breach, early close) and skips
-  halted accounts, so it no longer re-attaches exits during a flatten.
-- Restart mid-trade: the adopted position keeps its side, size and price, and its existing stop gets 15 s to show up.
-- Practice/test flatten only runs 15:55-18:00, so a test trade placed in the evening is not closed on the next bar.
-  Adopted positions are closed at practice flatten too.
-- Breached account replaced/reset (row changed, Save & apply): drawdown peak and daily history start fresh.
-- Daily history is kept per phase and payout cycle (State + StartBalance); payout winning days use it, and
-  "REQUEST PAYOUT" only fires once the account is flat.
-- Health: warns when the Instrument setting differs from the running contract (Stop, then Start) and lists
-  positions left in another contract after a roll.
-
-## Fix 2026-12-21 (bracket order errors)
-- NinjaTrader popups "can't be submitted: CancelPending" / "Buy stop can't be placed below the market" came from the
-  bracket guard attaching a stop and target again from the original entry price after price had moved past the stop.
-- Now: before placing exits, U7 checks the live price; if it is already past the stop or target it closes the trade
-  at market instead. The guard attaches exits at most once per position (waits 15 s for NinjaTrader to accept them);
-  if there is still no stop after that, it closes the position and adds a to-do. Any unfinished PB-stop or stop
-  order counts as protection. The log lists the orders it saw ("BRACKET GUARD orders seen").
-
-## What changed in v13
-- Eval pass rules per plan: new Firms columns "Eval consistency %" and "Eval min days" (Lucid Flex/Pro 40%,
-  Tradeify Select Flex 40% + 3 days, MFFU Rapid/Pro 50% + 2 days, MFFU Builder 1 day, FundedNext Flex 40%,
-  FTMO Pro 50%, FTMO Growth 40%; others none - confirm on each firm's site). An eval now passes only when:
-  profit >= target, enough trading days, best day <= consistency % of total profit, and the account is flat.
-  If one big day breaks the rule, the target shown rises (best day / %), e.g. a $1,400 day on Lucid Flex needs $3,500.
-- Consistency guard (Settings: EvalConsistencyGuard, EvalDayCapPct): an eval stops new entries for the day once
-  today's profit reaches 90% of the biggest day the rule allows (Lucid Flex 25K: 40% x 1,250 x 0.9 = $450).
-- Daily P&L per account is kept in U7\state\<account>.days (history starts with v13).
-- Target reached with a trade open: the trade is closed to lock it in, then the pass is checked.
-- Halting an account (pass, breach, payout) now flattens any open position, also one U7 did not know about.
-- Bracket guard: every 5 s, any open MNQ position in a managed account without a working stop gets a stop and
-  target (stop/RR from the account's current Risk & RR rule) and a CHECK ACCOUNT to-do.
-- Accounts with no firm or no balance show "no data" instead of a negative progress figure.
-
-
-## What changed in v12
-- Renamed to U7. File is now U7AddOn.cs, menu Control Center > New > U7, data folder Documents\NinjaTrader 8\U7.
-- IMPORTANT when updating: DELETE the old PropBotAddOn.cs from Documents\NinjaTrader 8\bin\Custom\AddOns\ before
-  compiling, or NinjaTrader reports duplicate classes.
-- On first start U7 copies your old PropBot data folder into the U7 folder (accounts, firms, ledger, trades...).
-  The old PropBot folder is left untouched; delete it yourself once U7 looks right.
-- Health checks header fixed (showed "System.Windows.Controls.TextBlock").
-
-
-## What changed in v11
-- Firms tab: one row per company + plan + size (e.g. "Lucid Flex 25K", "Lucid Pro 25K", "Tradeify Growth 50K",
-  "MFFU Rapid 50K", "FundedNext Rapid Daily 25K", "FTMO Pro 50K"). New columns: Company, Plan, Size K,
-  Eval profit target, Eval price, Activation fee. Horizontal scroll bar on every grid.
-- Profit target now comes from the firm row (Lucid Flex 25K = $1,250). An account's own target is only used if you
-  type one (leave it 0). On first start, old firm names are moved to the new ones (Lucid 25K -> Lucid Flex 25K,
-  Tradeify -> Select Flex, MFFU -> Pro, FundedNext -> Flex, FTMO -> Growth); re-pick the plan if yours is different.
-- Ledger: picking a firm with type Eval fee / Activation fee fills in the firm's price.
-- Health checks text is white; faint helper text is lighter so it reads on the dark background.
-- Fixed: Test LONG/SHORT no longer uses up the account's trade for the day (that is how 2/1 appeared), and if
-  NinjaTrader reports the entry fill late the stop and target are still placed (checked every second, after 5 s).
-
-
-## What changed in v10
-- Fixed: firms assigned on the Accounts tab vanished after Save & apply. The firm dropdown list was being emptied and
-  refilled on save, and that wrote a blank firm into every account. The list is now updated in place, and pending
-  edits are committed before saving.
-- Tabs now: Dashboard, To-Do, Goals, Accounts, Firms, Risk & RR, Risk preview, Ledger, Settings.
-  Calculator removed. Sessions moved into Settings (bottom expander). Health checks are on the Dashboard (expander).
-- Ledger: entry form (date, type, firm, account, size, amount, note) with faint hints; monthly and all-time totals;
-  green rows = money in, orange = money out. Types: Eval fee, Activation fee, Reset fee, Data / platform fee,
-  Payout, Refund, Other cost. Old "Fee" rows become "Other cost".
-- Settings: grouped (Market, Strategy, Risk stages, Safety, Monitoring) with a "What it does" column.
-- Danger zone (bottom of Settings): "Reset history" keeps your setup (accounts, firms, rules, goals, sessions,
-  settings) and clears trades, ledger, to-dos and logs. "Reset EVERYTHING" also restores default firms/rules/settings.
-  Both need the bot stopped, a Yes on a warning (default No), and typing RESET / RESET EVERYTHING.
-  Nothing is deleted: the old folder is moved to Documents\NinjaTrader 8\U7-backup-<date-time>.
-- Bottom bar shows "Saved" or "Unsaved changes". Colours everywhere: green ok, orange attention, red problem, grey off.
-  Hover any column header or button for what it means.
-
-Written without access to NinjaTrader: the engine part was type-checked against stand-in NinjaTrader classes and its
-risk logic was unit-tested, but the window (WPF) part was not compiled. Expect a compile fix or two (send me the error lines). SIM ACCOUNTS ONLY.
+U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
+U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
+payouts and to-dos.
 
 ## Install / update
-1. Copy U7AddOn.cs to Documents\NinjaTrader 8\bin\Custom\AddOns\ (replace the old one), NinjaScript Editor > Compile (F5).
-2. Restart NinjaTrader. Control Center > New > U7.
-   Your existing Accounts / Firms / Settings / To-Do are kept. New: Risk & RR rules, Goals, new Settings keys (added automatically).
-3. You need a live MNQ data feed (any connection that streams MNQ, e.g. a prop firm's Rithmic connection). Sim fills use it.
+1. Finish any sim test on the old version first. Only one U7 can be installed at a time.
+2. Copy `addon/U7AddOn.cs` to `Documents\NinjaTrader 8\bin\Custom\AddOns\` (replace the old one), then compile (F5).
+3. Restart NinjaTrader. Control Center > New > U7.
 
-## Practice month on sim accounts
-- Create sim accounts: Control Center > Accounts tab > right-click > Add Simulation Account (they go live the next
-  time you connect to a data provider).
-  Name them like the firm and size, e.g. "Sim-Lucid25K-01" ... "Sim-Lucid25K-25". The import uses the name to guess the firm.
-- Set each sim account's starting cash to the account size (25,000) in NinjaTrader.
-- U7 > Accounts > Import from NinjaTrader. For each row: Firm, State (Eval), Size 25, StartBalance 25000,
-  Eval profit target (e.g. 1500), tick Enabled. Save & apply.
-- Settings: Strategy = Practice (default). Practice makes one signal every PracticeEveryMin (15) minutes between
-  PracticeStart (09:35) and PracticeEnd (15:50) New York time = about 25 signals a day. Each signal goes to ONE account
-  (Priority, then fewest trades today, then Funded first). Open practice trades close at PracticeFlatten (15:55).
-  The practice strategy is a placeholder with no edge: its job is to exercise the workflow.
-- When you play the firm's part: after an eval "passes" (To-Do ACTIVATE FUNDED), change that row to State=Funded,
-  StartBalance = current balance, CycleStart = today, Save & apply: the account is released and trades as funded.
-  After a "payout" (To-Do REQUEST PAYOUT): in NinjaTrader withdraw the amount from the sim account (or just note it),
-  set StartBalance = new balance, CycleStart = today, PayoutsTaken +1, log it in Ledger, Save & apply.
-  After a breach (BUY REPLACEMENT): reset the sim account in NinjaTrader or make a new one, Import, Enable.
+On its first start v15 copies your whole data folder to `Documents\NinjaTrader 8\U7-before-v15`. To go back: put the old
+.cs file back, compile, and rename that folder to `U7`. Data must come from v13.2 or newer.
 
-## Risk & RR by stage (Risk & RR tab)
-Every account is in one stage; that stage's row (nearest size) decides risk, stop, RR and size:
-- EVAL_START, EVAL_NEAR_TARGET (profit >= EvalNearTargetPct of target), EVAL_LOW_BUFFER
-- FUNDED_BUILDING (no payout yet), FUNDED_NEAR_PAYOUT (profit >= FundedNearPayoutPct of payout goal),
-  FUNDED_AFTER_PAYOUT1, FUNDED_AFTER_PAYOUT2 (by PayoutsTaken), FUNDED_LOW_BUFFER
-- LOW_BUFFER = buffer (equity - drawdown floor) below LowBufferPct of the firm's max drawdown. It wins over the others.
-- RiskMode PctBuffer (RiskValue 0.15 = 15% of buffer) or Usd (RiskValue = dollars). Target = StopPts x Rr.
-- SizeToFinish: shrink size so one win just reaches the eval target / payout goal.
-- Safety caps (Settings): MaxRiskPctOfBuffer (0.5), half of the daily loss room, firm MaxContracts, rule MaxQty.
-  MinOneContract: trade 1 contract if the rule's risk is below one contract but 1 fits under the caps.
-  RaiseToWinDayMin: funded accounts size up so a win counts as a firm "winning day", if it fits under the caps.
-- Payout goal = Accounts "Payout threshold" if set, else firm BufferAbove + PayoutCap (or PayoutMin).
-- The default numbers are placeholders for the practice month. Change them any time; Save & apply uses them at once.
-- Risk preview tab: shows, for every account, the stage, why, the rule used, and the exact trade it would place now.
-- Accounts tab "Force stage (testing)": pin an account to a stage to test that row. Leave blank normally.
+## Trading
+1. Connect your accounts, press **Start** on the Dashboard.
+2. The **Next up** panel shows the account your next click trades: size, stop, target, dollars at risk, and why.
+3. Press **BUY** or **SELL**. One click = one trade on that one account. The stop and target go in the moment the entry
+   fills. Then the next account moves up.
 
-## Status light (Dashboard)
-- Banner: GREEN = running, all good. ORANGE = running with warnings. RED = problem (engine stopped while it should
-  run, no market data for HeartbeatMinutes while the market is open, contract roll due, no account connected).
-  GREY = stopped. The window title shows the same.
-- The lines under it say exactly what's OK / WARN / ERROR: engine, data heartbeat, contract roll date, accounts
-  connected / halted / in trade, order errors today, signals and entries today, last signal, HIGH To-Do items.
-- Rows: green ready, blue in a trade, yellow paused, orange offline, red halted. Columns include Stage, Progress
-  (to target or payout goal) and Next trade (size / stop / target / risk it would use now).
-- Test LONG / Test SHORT on selected: sends one trade now to the selected account (only accounts with "Sim" in the name)
-  with the same sizing and bracket as a real signal.
+- **Who is next:** Priority on the Accounts tab (1 first), then fewest trades today, then funded before evals, then name.
+- **Skip to the next account** moves the account to the back until your next trade. **Use the selected account** puts the
+  row you picked in the table first, for one trade.
+- **Nothing is sent** if the trade changed since the panel was drawn, on a double-click, without a live price, after the
+  daily close time, or when it would hedge. The panel says why.
+- **Hedging:** if another account at the same company is long, SELL is off for this one (at Lucid: any of your accounts
+  at any firm). Skip to an account at another firm if you want the other side.
+- An account leaves the line after "Max trades / day" (Accounts tab, 0 = no limit).
+- To try it out, use sim accounts: they work like real ones.
 
-## Goals (Goals tab) -> PLAN items on the To-Do
-- One row per month: payouts wanted ($ and count), funded accounts by month end, accounts to keep running,
-  fee budget, cost of one eval.
-- Every morning (and with "Build today's plan now") the To-Do gets PLAN items: how many evals to buy today, funded
-  pace with your real pass rate (after 5 finished evals), payout pace vs the month, fee budget pace, daily routine.
-- Log every fee and payout in the Ledger tab, or the plan is wrong.
+U7 opens nothing by itself, but it still **closes** trades: at the daily close time (15:55 ET), before an early close, when
+an eval reaches its target, at 80% of a daily loss limit, at a breach, when a stop is missing, and on KILL.
 
-## Safety and restart behaviour
-- Restarting NinjaTrader or the engine: trades already taken today, today's start equity and the drawdown peak are
-  restored from disk; an open position is adopted (never added to) and a HIGH To-Do asks you to check its bracket.
-- Drawdown floor: trails the peak (intraday for Trailing, end of day for EOD) and stops at the account's initial balance
-  (Accounts "Initial balance", 0 = size x 1000). Payouts (StartBalance changes) don't move the floor. Changing State
-  (eval -> funded) resets the peak.
-- Exit orders are GTC (they don't expire at the session end). Entries that don't fill in 60 s are released with a To-Do.
-- Saves are written to a temp file and swapped in, so a crash can't leave a half-written file (a .bak is kept).
-- Contract roll: the status light warns 5 days before (MNQ rolls ~8 days before the 3rd-Friday expiry). Change
-  Settings > Instrument, Save & apply, Stop, Start.
-- Firms marked Banned are never traded. KILL flattens and halts everything.
+## Firms
+The Firms tab holds only firms that connect to NinjaTrader. **Trading** column:
+- **Allowed** (green): the firm lets you run your own bot. Clicks and automatic signals.
+- **Manual only** (blue): Apex, Take Profit Trader (TPT), Tradeify, TradeDay. Your clicks only.
+- **Banned** (red): never traded. Set it yourself if you want a firm left alone.
 
-## Settings worth knowing
-Strategy (Practice | FairValue), TradeMode (Overlap | Sequential | Parallel), PracticeEveryMin / Start / End / Flatten,
-UseStrategyStop, EvalNearTargetPct, FundedNearPayoutPct, LowBufferPct, MaxRiskPctOfBuffer, MinOneContract,
-RaiseToWinDayMin, HeartbeatMinutes, Instrument, AllowTestOnNonSim.
+Before trading Apex or Take Profit Trader, ask them in writing whether an order button that attaches the stop and target,
+and closes trades at a set time, is fine under their bot ban.
 
-## Files (Documents\NinjaTrader 8\U7\)
-Accounts / Firms / RiskRules / Goals / Sessions / Settings / Ledger / Todo / Trades .csv, logs\<account>.log (every
-entry with stage, reason, size, stop, target, risk; every skip with the reason), state\ (peak and day-start per account),
-save-errors.log. Trades.csv has Stage, RiskUsd, StopPts, TgtPts, Rr per trade: that's your proof each stage used its rule.
+The notes column says when and where each row was checked. Rows marked third-party come from review sites, because the
+firm's own page could not be read. Check the firm's page before you buy. Left out: Topstep and Alpha Futures (not on
+NinjaTrader), E8 (bans semi-automated tools), Earn2Trade, Funded Futures Network, Tradeify Growth (no longer sold).
+
+Newer columns: caps by payout number, payouts per account, minimum cycle profit, eval floor lock.
+
+## Risk & RR by stage
+Every account is in one stage, and that stage's row decides risk, stop and RR. A row for the account's firm plan wins
+over a row for any firm; then the nearest size counts.
+- EVAL_START, EVAL_NEAR_TARGET, EVAL_LOW_BUFFER
+- FUNDED_BUILDING, FUNDED_NEAR_PAYOUT, FUNDED_AFTER_PAYOUT1, FUNDED_AFTER_PAYOUT2, FUNDED_LOW_BUFFER
+- LOW_BUFFER (room to the floor below 35% of the max drawdown) wins over the others.
+- Caps on top: half the room to the floor, half the daily loss room, the firm's contract limits.
+- An eval that has its target but still needs trading days trades 1 contract.
+
+### Optimizer
+Pick a firm plan, type your edge and trades a day, press **Find the best risk and RR** (about 15 seconds). It simulates
+thousands of accounts under that plan's rules, with U7's own sizing, and suggests risk and RR for all eight stages.
+**Use these** saves them as rows for that plan.
+- *Your edge (R)*: average result per trade after costs, in units of risk. 0.10 = risking $100 makes $10 on average.
+  This number is yours. The optimizer assumes it is the same at every RR, and cannot tell you whether you have an edge.
+  Your real average is under Health checks once you have trades.
+- *Aim*: most dollars per eval bought, or most dollars per trade (when good signals are what you run out of).
+- It keeps each row's stop distance. Change the stop in the table first if you want another one.
+- It counts a payout as soon as the rules allow one, as the to-do does. It leaves out slippage and news rules.
+- Big suggested risk on evals is normal: an eval costs a fee, not the drawdown. Check it against the firm's own rules.
+
+## Day to day
+- **Banner:** green = ready, orange = warnings or no trade possible now, red = problem, grey = stopped.
+- **To-Do:** payouts to request, funded accounts to activate, evals to replace.
+- After passing: State = Funded, StartBalance = new balance, CycleStart = today, Save & apply.
+- After a payout: StartBalance = new balance, CycleStart = today, PayoutsTaken + 1, log it in the Ledger, Save & apply.
+- **Edge check** (Health checks): compares your clicked trades with the expected edge, from 30 trades on. A bad run pauses
+  new trades (AutoPause setting).
+- Log every fee and payout in the Ledger, or Goals and the plan are wrong.
+
+## Automatic signals (off)
+Settings > Strategy = FairValue switches U7's own NY open signals on, for firms marked Allowed only. Then Stop, Start and
+reopen the window to see its settings and sessions.
+
+## Safety and restarts
+- After a restart, trades taken today, the day's start balance and the drawdown peak come back from disk. An open position
+  is adopted, never added to, and does not count as one of your clicked trades in the edge check.
+- A position without a stop gets one within seconds, also if you opened it outside U7.
+- Exit orders do not expire at the session end. KILL closes and halts everything.
+- Contract roll: the banner warns 5 days before. Change Instrument, Save & apply, Stop, Start.
+
+## Files (`Documents\NinjaTrader 8\U7\`)
+Accounts, Firms, RiskRules, Goals, Sessions, Settings, Ledger, Todo and Trades (.csv), `logs\<account>.log`, `state\`.
+In Trades.csv your clicks have Strategy = Manual.
 
 ## Known limits
-- No firm API: balances come from NinjaTrader; drawdown and payout eligibility are calculated from the Firms tab rules.
-- Only trades placed by the add-on count toward winning days and consistency.
-- Exchange holidays are unknown to the heartbeat check (it may show red on a holiday).
-- FairValue strategy is a public-information approximation; on 2025-2026 data it had no edge except NY 40/2.5 (see v8 notes).
+- Balances come from NinjaTrader. Drawdown and payouts are calculated from the Firms tab, not read from the firm.
+- Never run inside NinjaTrader by its author. What was checked without it: `research/ntstub/v15/run.sh` (logic, sizing,
+  data move) and `check_window.sh` (type check of the whole file, window included).
 
-See ROADMAP.md for the practice month -> strategy -> live checklist.
+## History
+- v15: button trading, Next up panel, Manual only firms, new firm list, optimizer, manual trades in the stats. Removed:
+  Practice signals, Parallel and Sequential modes, Test buttons, the unused calculator, the Risk preview tab (now at the
+  bottom of Risk & RR).
+- v13.5: trades matched by contract; lost trades taken back. v13.4: automatic expected win rate. v13.3: firm rows from the
+  firms' own sites. v13.1: hedge guard. v13: eval consistency and minimum days. v12: renamed from PropBot. Details: git log.
