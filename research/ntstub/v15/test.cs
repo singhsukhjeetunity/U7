@@ -1,4 +1,4 @@
-// Tests of the v15 and v16 logic without NinjaTrader. Run with research/ntstub/v15/run.sh
+// Tests of the v15 to v17 logic without NinjaTrader. Run with research/ntstub/v15/run.sh
 using System; using System.IO; using System.Linq; using System.Collections.Generic; using NinjaTrader.Cbi; using NinjaTrader.Data; using NinjaTrader.NinjaScript.AddOns;
 public static class T {
   static int bad, n;
@@ -101,6 +101,56 @@ public static class T {
     e.Stop(); NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = keep;
   }
 
+  // open trades list, Close, Eval passed, Payout taken
+  static void Screen() {
+    PXStore.Accounts.Clear(); PXStore.Trades.Clear(); PXStore.Todos.Clear(); PXStore.Ledger.Clear(); Account.All.Clear();
+    var a1 = Acc("E1", 25000); var a2 = Acc("E2", 25000); var fu = Acc("FUNDED-1", 25000);
+    var r1 = Row("E1", "Lucid Flex 25K", 25, "Eval", 2); var r2 = Row("E2", "Lucid Flex 25K", 25, "Eval", 1); r1.MaxTradesPerDay = 0; r2.MaxTradesPerDay = 0;
+    Set("SignalRule", "Off"); Set("FlattenTime", "235959"); Set("ManualClickGapSec", "0");
+    var e = PXEngine.I; e.Start(); var b = BarsRequest.Last.Bars; double px = 25000; b.C = i => px; b.Count = 30; BarsRequest.Last.Tick(); System.Threading.Thread.Sleep(3300);
+    Ok("the whole line, in priority order", string.Join(",", e.Next().Line.ToArray()) == "E2,E1", string.Join(",", e.Next().Line.ToArray()));
+    Ok("no open trades yet", e.OpenTrades().Count == 0);
+    e.ManualTrade(1, e.Next()); var o = e.OpenTrades(); Ok("sent, not filled: listed without a profit", o.Count == 1 && o[0].Account == "E2" && !o[0].Filled && !o[0].HasPnl);
+    Fill(a2, 25000); e.ManualTrade(1, e.Next()); Fill(a1, 25000); px = 25010; BarsRequest.Last.Tick(); o = e.OpenTrades(); int q = a2.Sent[0].Quantity;
+    Ok("live profit = points x size x $2, with the working stop and target", o.Count == 2 && o[0].Side == "LONG" && o[0].Pnl == 10 * q * 2 && o[0].Stop == 24975 && o[0].Target == 25031.25, o[0].Pnl + " " + o[0].Stop + " " + o[0].Target);
+    string m = e.CloseOne("E2"); Ok("Close closes only that account", a2.Flattens == 1 && a1.Flattens == 0 && a1.Positions.Count == 1, m);
+    Ok("it shows as closing", e.OpenTrades().First(x => x.Account == "E2").Closing);
+    System.Threading.Thread.Sleep(17000); Ok("then leaves the list and is logged, with no new stop or position", e.OpenTrades().Count == 1 && PXStore.Trades.Count(t => t.Account == "E2") == 1 && a2.Sent.Count == 3 && a2.Positions.Count == 0, a2.Sent.Count);
+    Ok("Close without a trade says so", e.CloseOne("E2").Contains("no open trade"));
+    Ok("open trade is seen before a phase change", e.HasOpenTrade("E1") && !e.HasOpenTrade("E2"));
+
+    // passed, new account name
+    Ok("wrong phase is refused", PXPhase.Paid(PXStore.Ledger, r2, null, 100, 25000).Length > 0 && PXStore.Ledger.Count == 0);
+    Ok("a name in use is refused", PXPhase.Passed(PXStore.Accounts, PXStore.Ledger, r2, "E1", 25000, 0).Contains("already in use"));
+    m = PXPhase.Passed(PXStore.Accounts, PXStore.Ledger, r2, "FUNDED-1", 25000, 80); e.NewPhase("FUNDED-1"); e.Reload(); PXPhase.TickOff("ACTIVATE FUNDED", "E2", r2.Firm); System.Threading.Thread.Sleep(3300);
+    var f1 = PXStore.Accounts.FirstOrDefault(x => x.Account == "FUNDED-1");
+    Ok("passed: funded row made, eval off, fee logged, to-do ticked off", m == "" && f1 != null && f1.State == "Funded" && f1.Firm == r2.Firm && f1.Priority == 1 && f1.Enabled && !r2.Enabled && r2.State == "Eval" && PXStore.Ledger[0].Type == "Activation fee" && PXStore.Ledger[0].Amount == 80 && PXStore.Todos.Count(t => t.Action == "ACTIVATE FUNDED" && t.Done) == 1, m);
+    Ok("the funded account is next in line", e.Next().Account == "FUNDED-1", e.Next().Account + " " + e.Next().Block);
+    // payout: balance falls by $500, which must not look like a loss, and today's profit must not count again
+    fu.Equity = 25900; System.Threading.Thread.Sleep(3300); fu.Equity = 25400; f1.PayoutsTaken = 0;
+    e.NewPhase("FUNDED-1"); m = PXPhase.Paid(PXStore.Ledger, f1, PXStore.FindFirm(f1.Firm), 450, 25400); e.Reload(); System.Threading.Thread.Sleep(3300); var d = e.Snapshot().First(x => x.Account == "FUNDED-1");
+    Ok("payout: cycle restarts, count up, share logged", m == "" && f1.PayoutsTaken == 1 && f1.StartBalance == 25400 && f1.Enabled && PXStore.Ledger[0].Type == "Payout" && PXStore.Ledger[0].Amount == 450);
+    Ok("payout is no loss of today and no profit of the new cycle", d.DayPnl == 0 && d.Profit == 0 && d.Status == "ready", d.DayPnl + " " + d.Status + " " + d.Payout);
+    string dayFile = File.ReadAllText(Path.Combine(PXStore.Dir, "state", "FUNDED-1.days")); Ok("daily history starts over", !dayFile.Contains("900") && !dayFile.Contains("400"), dayFile.Trim());
+    var ap = new PXAccount { Account = "AP", Firm = "Apex EOD 50K", SizeK = 50, State = "Funded", StartBalance = 50000, PayoutsTaken = 5, Enabled = true };
+    PXPhase.Paid(PXStore.Ledger, ap, PXStore.FindFirm(ap.Firm), 500, 50100); Ok("last allowed payout switches the account off", ap.PayoutsTaken == 6 && !ap.Enabled);
+    // sim account passed under the same name
+    a1.Positions.Clear(); r1.StartBalance = 25000; m = PXPhase.Passed(PXStore.Accounts, PXStore.Ledger, r1, "e1", 26250, 0); Ok("same account goes on as funded, no extra row", m == "" && r1.State == "Funded" && r1.Enabled && PXStore.Accounts.Count == 3 && r1.StartBalance == 26250);
+    e.Stop(); Ok("Close needs a running U7", e.CloseOne("E1").Contains("Start")); PXStore.Ledger.Clear(); PXStore.Todos.Clear();
+  }
+
+  // switching to the NY open rule in the middle of the session works without a restart
+  static void Switch() {
+    PXStore.Accounts.Clear(); Account.All.Clear(); Acc("S1", 25000); Row("S1", "Lucid Flex 25K", 25, "Eval", 1).MaxTradesPerDay = 0; Set("SignalRule", "Off"); TimeZoneInfo keep = NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo;
+    try { NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"); } catch { }
+    var e = PXEngine.I; e.Start(); var b = BarsRequest.Last.Bars; var t0 = new DateTime(2026, 12, 21, 9, 0, 0); var q = new List<double>(); for (int i = 0; i < 30; i++) q.Add(25000 + i % 2); q.Add(25000); q.Add(25003);
+    b.T = i => t0.AddMinutes(i); b.C = i => q[Math.Min(i, q.Count - 1)]; b.O = i => i == 0 ? 25000 : q[Math.Min(i, q.Count) - 1]; b.Count = q.Count + 1; BarsRequest.Last.Tick(); System.Threading.Thread.Sleep(3300);
+    Set("SignalRule", "FairValue"); e.RuleChanged(); q.Add(25040); b.Count = q.Count + 1; BarsRequest.Last.Tick();
+    Ok("rule switched on after 9:30 still knows the fair price", e.Alert != null && e.Alert.Dir == 1, e.LastSignal);
+    e.RuleChanged(); Ok("switching rules ends the waiting signal", e.Alert == null);
+    e.Stop(); NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = keep;
+  }
+
   static void Rules() {
     var f = PXStore.FindFirm("Apex Intraday 50K"); var a = new PXAccount { Account = "R", Firm = f.Firm, SizeK = 50, State = "Eval", StartBalance = 50000 };
     Ok("Apex eval floor climbs past start (locks at the target)", PXRisk.Floor(a, f, 52900) == 50900 && PXRisk.Floor(a, f, 56000) == 53000, PXRisk.Floor(a, f, 52900));
@@ -152,7 +202,9 @@ public static class T {
 
   public static void Main(string[] a) {
     NinjaTrader.Core.Globals.UserDataDir = a[1]; NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo = TimeZoneInfo.Local; PXStore.LoadOnce();
-    if (a[0] == "logic") { Engine(); Alerts(); Rules(); Parity(); }
+    if (a[0] == "logic") { Engine(); Rules(); Parity(); }
+    if (a[0] == "alerts") { Alerts(); Switch(); }
+    if (a[0] == "screen") Screen();
     if (a[0] == "opt") Optimize(a[2], double.Parse(a[3], System.Globalization.CultureInfo.InvariantCulture), a.Length > 4);
     if (a[0] == "migrate") {
       Ok("old data copied first", File.Exists(Path.Combine(a[1], "U7-before-v15", "Settings.csv")));

@@ -1,4 +1,4 @@
-# U7 v16 - install and use
+# U7 v17 - install and use
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -19,6 +19,7 @@ If you come from a version before v15, the first start copies your whole data fo
    fills. Then the next account moves up.
 
 - **Who is next:** Priority on the Accounts tab (1 first), then fewest trades today, then funded before evals, then name.
+- In the table below, that account has a blue frame and says NEXT; the others show their place in line (2, 3 ...).
 - **Skip to the next account** moves the account to the back until your next trade. **Use the selected account** puts the
   row you picked in the table first, for one trade.
 - **Nothing is sent** if the trade changed since the panel was drawn, on a double-click, without a live price, after the
@@ -27,6 +28,9 @@ If you come from a version before v15, the first start copies your whole data fo
   at any firm). Skip to an account at another firm if you want the other side.
 - An account leaves the line after "Max trades / day" (Accounts tab, 0 = no limit).
 - To try it out, use sim accounts: they work like real ones.
+- **Open trades** appear under the buttons with their live profit (before commission). **Close** ends that one trade at the
+  market price, without asking again.
+- **Small view** shows only the signal, the next trade and the two buttons, on top of your other windows. Close it to go back.
 
 U7 opens nothing by itself, but it still **closes** trades: at the daily close time (15:55 ET), before an early close, when
 an eval reaches its target, at 80% of a daily loss limit, at a breach, when a stop is missing, and on KILL.
@@ -70,8 +74,12 @@ thousands of accounts under that plan's rules, with U7's own sizing, and suggest
 ## Day to day
 - **Banner:** green = ready, orange = warnings or no trade possible now, red = problem, grey = stopped.
 - **To-Do:** payouts to request, funded accounts to activate, evals to replace.
-- After passing: State = Funded, StartBalance = new balance, CycleStart = today, Save & apply.
-- After a payout: StartBalance = new balance, CycleStart = today, PayoutsTaken + 1, log it in the Ledger, Save & apply.
+- After passing: Accounts tab, select the eval, **Eval passed**. Pick the funded account's name in NinjaTrader, check the
+  balance and fee, Save. U7 makes the funded row, switches the eval off and logs the fee.
+- After a payout: wait until NinjaTrader shows the lower balance, then **Payout taken**. It starts the next cycle and logs
+  your share.
+- Both also open from the To-Do tab: select the line, press **Fill it in**.
+- Firms shows only the plans your accounts use (*Show all firms* for the rest). Rare columns on Accounts: *Show more columns*.
 - **Edge check** (Health checks): compares your clicked trades with the expected edge, from 30 trades on. A bad run pauses
   new trades (AutoPause setting).
 - Log every fee and payout in the Ledger, or Goals and the plan are wrong.
@@ -79,7 +87,7 @@ thousands of accounts under that plan's rules, with U7's own sizing, and suggest
 ## Signals: U7 tells you when to press
 In Manual mode U7 checks a rule on every closed 1-minute bar (setting SignalRule). On a signal:
 - a rising sound (BUY) or a falling one (SELL), and a small window on top of your other windows with the account, size,
-  stop, target, risk and one button. One click there places the trade. It never takes the keyboard focus.
+  stop, target, risk and one button (not while Small view is open, which is on top already). One click there places the trade. It never takes the keyboard focus.
 - on the Dashboard the right button flashes and counts down. The other side is off until you click, pass or run out of time.
 - *Not this one* passes on it. After 120 seconds (SignalValidSec) it counts as missed.
 - If the first account in line would hedge, U7 brings up the first one that may take that side.
@@ -89,7 +97,7 @@ In Manual mode U7 checks a rule on every closed 1-minute bar (setting SignalRule
 there to try the alerts on sim. Its trades have Strategy = Placeholder and stay out of your statistics. The real rule goes
 into `PXEngine.RuleSignal`. SignalRule = FairValue uses U7's NY open rule instead; Off = no signals.
 Signals.csv lists every signal, what became of it, how many seconds you took and the price at that moment.
-The U7 window must stay open (minimised is fine). *Try the alert* shows a sample at any time, also with the market closed.
+The U7 window must stay open (minimised is fine). Pick the rule, sound and pop-up at the top of the Dashboard. *Try the alert* shows a sample at any time, also with the market closed.
 
 ## Automatic signals (off)
 Settings > Strategy = FairValue switches U7's own NY open signals on, for firms marked Allowed only. Then Stop, Start and
@@ -112,6 +120,8 @@ In Trades.csv your clicks have Strategy = Manual.
   data move) and `check_window.sh` (type check of the whole file, window included).
 
 ## History
+- v17: open trades list with Close, next account highlighted, Eval passed and Payout taken buttons, signal bar, small view,
+  shorter Accounts and Firms tabs. A payout no longer looks like a loss of that day.
 - v16: signal alerts (SignalRule, sound, pop-up, countdown, Signals.csv). Still nothing is sent without a click.
 - v15: button trading, Next up panel, Manual only firms, new firm list, optimizer, manual trades in the stats. Removed:
   Practice signals, Parallel and Sequential modes, Test buttons, the unused calculator, the Risk preview tab (now at the

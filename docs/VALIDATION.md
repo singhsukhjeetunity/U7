@@ -1,4 +1,4 @@
-# U7 v16 - how to check it (sim accounts only)
+# U7 v17 - how to check it (sim accounts only)
 
 Tick each box. If one fails, send the matching file from `Documents\NinjaTrader 8\U7\logs\` and a screenshot.
 Times are New York time.
@@ -28,6 +28,15 @@ Times are New York time.
 - [ ] Click in the pop-up: one trade on the account shown, then the pop-up closes by itself.
 - [ ] Leave one alone: gone after 2 minutes, no trade, "missed" in Signals.csv. *Not this one* gives "passed by you".
 
+## Screen
+- [ ] The account in Next up has a blue frame and NEXT in the table. Change Priority on the Accounts tab: it moves.
+- [ ] With 2 trades open, both are listed with a moving profit. Close on one closes only that one, and its stop and target go.
+- [ ] Small view: buttons work, the signal flashes there, closing it brings the full window back with the buttons in place.
+- [ ] Switch the signal rule, sound and pop-up on the Dashboard; the Settings tab shows the same values.
+- [ ] Eval passed on a sim account: funded row, fee in the Ledger, to-do ticked off, the account is back in line.
+- [ ] Payout taken: Payouts taken + 1, Today $ is 0, your share in the Ledger.
+- [ ] Firms shows only your plans, Show all firms shows the rest.
+
 ## Optimizer
 - [ ] Risk & RR: pick a plan, run it. It finishes, and the rest of U7 keeps working meanwhile.
 - [ ] Use these: 8 rows for that plan at the top of the table, and Next up shows the new size for its accounts.
@@ -36,7 +45,7 @@ Times are New York time.
 - [ ] Target reached and the rules met: any open trade is closed, the account halts, HIGH to-do ACTIVATE FUNDED.
 - [ ] One big day on Lucid Flex 25K: "target hit but best day ... needs $X total", no pass.
 - [ ] Breach: position closed, account halts, to-do BUY REPLACEMENT.
-- [ ] Payout: REQUEST PAYOUT once flat. After you update the row, the account is back in line.
+- [ ] Payout: REQUEST PAYOUT once flat. After Payout taken, the account is back in line.
 - [ ] Apex funded: the payout check counts 5 qualifying days and the 50% best day.
 
 ## Safety

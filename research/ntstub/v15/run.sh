@@ -14,10 +14,12 @@ P
 core "$root/addon/U7AddOn.cs" "$w/new.cs"
 mcs -langversion:5 -out:"$w/t.exe" "$here/../nt.cs" "$w/new.cs" "$here/test.cs"
 if [ "$1" = opt ]; then mkdir -p "$w/o"; mono "$w/t.exe" opt "$w/o" "${@:2}"; exit; fi
-mkdir -p "$w/a" "$w/m"
+mkdir -p "$w/a" "$w/b" "$w/c" "$w/m"
 # the tests need a clock between 0:00 and 18:00: this time zone makes it noon
 n=$((10#$(date -u +%H) - 12)); [ $n -ge 0 ] && n=+$n; export TZ=Etc/GMT$n
-mono "$w/t.exe" logic "$w/a"
+# three groups side by side, each with its own data folder
+mono "$w/t.exe" logic "$w/a" > "$w/1" & p1=$!; mono "$w/t.exe" alerts "$w/b" > "$w/2" & p2=$!; mono "$w/t.exe" screen "$w/c" > "$w/3" & p3=$!
+bad=0; for p in $p1 $p2 $p3; do wait $p || bad=1; done; cat "$w/1" "$w/2" "$w/3"; [ $bad = 0 ]
 git -C "$root" show 354fd59:addon/U7AddOn.cs > "$w/old_full.cs"; core "$w/old_full.cs" "$w/old.cs"
 mcs -langversion:5 -out:"$w/old.exe" "$here/../nt.cs" "$w/old.cs" "$here/old_data.cs"
 mono "$w/old.exe" "$w/m"; mono "$w/t.exe" migrate "$w/m"

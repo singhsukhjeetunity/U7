@@ -24,6 +24,8 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v17 (screen): list of open trades with live profit and a Close button, the account that is next stands out in the table,
+// "Eval passed" and "Payout taken" fill in the rows and the ledger, signal bar and small view on the Dashboard.
 // v16 (signal alerts): U7 reads the signal itself from the 1-minute bars (setting SignalRule) and tells you to press: sound,
 // lit button, pop-up on top of your other windows, countdown. It still sends nothing until you click. The rule in use is a
 // PLACEHOLDER without an edge; the real rule goes into PXEngine.RuleSignal.
@@ -232,6 +234,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string Trades { get; set; }
         public string Payout { get; set; }
         public string Status { get; set; }
+        public string Line { get; set; }             // place in the line for the next trade: NEXT, 2, 3 ... (set by the window)
+        public bool IsNext { get; set; }
     }
 
     public class PXPreview
@@ -262,8 +266,17 @@ namespace NinjaTrader.NinjaScript.AddOns
         public int Qty, Ready;
         public double StopPts, TgtPts, Rr, Risk, Win, Buffer;
         public bool Picked;
-        public List<string> After = new List<string>();
+        public List<string> After = new List<string>(), Line = new List<string>();   // Line = every ready account, in order
         public bool SameTrade(PXNext o) { return o != null && o.Account == Account && o.Qty == Qty && o.StopPts == StopPts && o.TgtPts == TgtPts; }
+    }
+
+    // One open trade, for the list on the Dashboard.
+    public class PXOpen
+    {
+        public string Account = "", Firm = "", Side = "";
+        public int Qty;
+        public double Entry, Stop, Target, Pnl;
+        public bool Filled, HasPnl, Closing;
     }
 
     // A signal U7 found, waiting for your click.
@@ -791,7 +804,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             { "Instrument", new[] { "1 Market", "Contract to trade, e.g. MNQ 03-27. Change it at each roll (the status light warns you)." } },
             { "Strategy", new[] { "2 Trading", "Manual = U7 never trades by itself, you press BUY or SELL. FairValue = U7 also trades its own NY open signals on firms marked Allowed (press Stop, then Start, and reopen this window to see its settings)." } },
-            { "SignalRule", new[] { "2 Trading", "What U7 watches for you in Manual mode. Placeholder = 9 / 21 average cross, ONLY for trying out the alerts, it has no edge. FairValue = U7's NY open rule (press Stop, then Start). Off = no signals." } },
+            { "SignalRule", new[] { "2 Trading", "What U7 watches for you in Manual mode. Placeholder = 9 / 21 average cross, ONLY for trying out the alerts, it has no edge. FairValue = U7's NY open rule. Off = no signals. Also on the Dashboard." } },
             { "SignalHours", new[] { "2 Trading", "New York time in which the Placeholder rule may signal, e.g. 09:30-15:30, or 18:00-15:30 for the whole session. FairValue uses its own session times." } },
             { "SignalValidSec", new[] { "2 Trading", "How long a signal waits for your click before it counts as missed." } },
             { "SignalSound", new[] { "2 Trading", "true = a rising sound for BUY, a falling one for SELL." } },
@@ -955,6 +968,59 @@ namespace NinjaTrader.NinjaScript.AddOns
     #endregion
 
     #region Stats (edge decay, circuit breaker, firm exposure)
+    // "Eval passed" and "Payout taken": fill in the account rows and the ledger. The error text is empty when it worked.
+    public static class PXPhase
+    {
+        static string Today { get { return DateTime.Now.ToString("yyyy-MM-dd"); } }
+
+        // The funded account often has a new name in NinjaTrader: then it gets its own row and the eval's row is switched off.
+        public static string Passed(IList<PXAccount> rows, IList<PXLedger> ledger, PXAccount a, string name, double start, double fee)
+        {
+            name = (name ?? "").Trim();
+            if (a == null || "Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase)) return "Pick an account in the Eval phase.";
+            if (name.Length == 0) return "Pick the funded account's name.";
+            if (start <= 0) return "Enter the funded account's balance.";
+            if (fee < 0) return "The fee cannot be below 0.";
+            PXAccount to = a;
+            if (!name.Equals(a.Account, StringComparison.OrdinalIgnoreCase))
+            {
+                to = rows.FirstOrDefault(x => name.Equals(x.Account, StringComparison.OrdinalIgnoreCase));
+                if (to != null && to.Enabled) return name + " is already in use as another account. Pick the new funded account.";
+                if (to == null) { to = new PXAccount { Account = name }; rows.Insert(rows.IndexOf(a) + 1, to); }
+                to.Firm = a.Firm; to.SizeK = a.SizeK; to.InitialBalance = a.InitialBalance; to.Priority = a.Priority; to.MaxTradesPerDay = a.MaxTradesPerDay;
+                to.Sessions = a.Sessions; to.MaxTradesPerSession = a.MaxTradesPerSession; to.StartOffsetMin = a.StartOffsetMin;
+                a.Enabled = false;
+            }
+            to.State = "Funded"; to.StartBalance = start; to.CycleStart = Today; to.PayoutsTaken = 0; to.ProfitTarget = 0; to.PayoutThreshold = 0; to.ForceStage = ""; to.Enabled = true;
+            if (fee > 0) ledger.Insert(0, new PXLedger { Date = Today, Type = "Activation fee", Firm = a.Firm, Account = name, SizeK = a.SizeK, Amount = Math.Round(fee, 2) });
+            return "";
+        }
+
+        // received = your share; balance = what the account holds after the payout.
+        public static string Paid(IList<PXLedger> ledger, PXAccount a, PXFirm f, double received, double balance)
+        {
+            if (a == null || !"Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase)) return "Pick an account in the Funded phase.";
+            if (received <= 0) return "Enter what you received.";
+            if (balance <= 0) return "Enter the balance after the payout.";
+            a.PayoutsTaken++; a.StartBalance = balance; a.CycleStart = Today;
+            a.Enabled = f == null || f.MaxPayouts <= 0 || a.PayoutsTaken < f.MaxPayouts;   // the last payout closes the account
+            ledger.Insert(0, new PXLedger { Date = Today, Type = "Payout", Firm = a.Firm, Account = a.Account, SizeK = a.SizeK, Amount = Math.Round(received, 2), Note = "payout " + a.PayoutsTaken });
+            return "";
+        }
+
+        // Ticks off the to-do this step belongs to. A step taken before U7 asked for it is noted too, because Goals counts passes there.
+        public static void TickOff(string action, string account, string firm)
+        {
+            lock (PXStore.Gate)
+            {
+                if (action == "ACTIVATE FUNDED" && !PXStore.Todos.Any(t => t.Action == action && t.Account == account)) PXStore.AddAction(1, action, account, firm, "Entered by you.");
+                foreach (PXTodo t in PXStore.Todos) if (!t.Done && t.Action == action && t.Account == account) t.Done = true;
+                PXStore.TodoVersion++;
+                PXCsv.Save("Todo.csv", PXStore.Todos);
+            }
+        }
+    }
+
     public static class PXStats
     {
         // z-score of live mean R versus expected mean R. Negative = live edge worse than expected.
@@ -1885,6 +1951,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public DateTime LastGuard = DateTime.MinValue;
         public DateTime ExitsSentAt = DateTime.MinValue;
         public int GuardTries;
+        public bool PhaseReset;         // passed or paid: Reload starts the day and the daily history over
     }
 
     public class PXEngine
@@ -2080,11 +2147,105 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (fr == null) { r.Halted = true; r.HaltReason = "no firm picked"; continue; }
                     if (fr.IsBanned) { r.Halted = true; r.HaltReason = "firm is marked Banned"; continue; }
                     if (!accts.ContainsKey(a.Account)) { Account ac = FindAccount(a.Account); if (ac == null) { r.Halted = true; r.HaltReason = "account not found in NinjaTrader"; continue; } accts[a.Account] = ac; if (hooked.Add(a.Account)) { ac.ExecutionUpdate += OnExec; ac.OrderUpdate += OnOrder; } }
+                    if (r.PhaseReset) StartOver(r, a);
                     r.Halted = false; r.HaltReason = ""; r.PayoutAlerted = false; r.PayoutInfo = "";
                     PXStore.Log(a.Account, "row changed by Save & apply: account released (" + sig + ")");
                 }
                 foreach (string name in rt.Keys.ToList())
                     if (!rows.Any(x => x.Account == name) && !rt[name].InTrade) rt.Remove(name);
+            }
+        }
+
+        // Passed or paid: the daily history of the old phase or payout cycle no longer counts. Call before the row is saved.
+        public void NewPhase(string account)
+        {
+            lock (gate)
+            {
+                PXRuntime r;
+                if (rt.TryGetValue(account, out r)) { r.PhaseReset = true; r.DayPnl.Clear(); }
+                foreach (string ext in new[] { ".days", ".day" })
+                    try { string p = Path.Combine(PXStore.Dir, "state", account + ext); if (File.Exists(p)) File.Delete(p); } catch { }
+            }
+        }
+
+        // The payout is not a loss of today, and today's profit before it does not count for the next payout.
+        void StartOver(PXRuntime r, PXAccount a)
+        {
+            r.PhaseReset = false; r.EvalInfo = "";
+            double eq = EquityNow(r.Account);
+            r.DayStartSet = eq > 0;
+            if (eq > 0) { r.Equity = eq; r.DayStart = eq; SaveDay(r); }
+            r.DayPnl.Clear(); r.DayPnlState = DayKey(a); SaveDays(r);
+        }
+
+        // What NinjaTrader shows as the balance now (0 = unknown).
+        public static double EquityNow(string account)
+        {
+            try { Account ac = FindAccount(account); return ac == null ? 0 : ac.Get(AccountItem.NetLiquidation, Currency.UsDollar); } catch { return 0; }
+        }
+
+        // The largest payout the rules allow now (0 = not eligible).
+        public double PayoutMax(PXAccount a)
+        {
+            lock (gate)
+            {
+                PXRuntime r; PXFirm f = PXStore.FindFirm(a.Firm); string info; double max;
+                if (f == null || !rt.TryGetValue(a.Account, out r)) return 0;
+                return PXPayout.Check(a, f, r.Equity, out info, out max, r.DayPnl) ? max : 0;
+            }
+        }
+
+        public bool HasOpenTrade(string account)
+        {
+            lock (gate) { Account ac = FindAccount(account); return ac != null && OpenPosition(ac) != null; }
+        }
+
+        // ---------------- open trades list
+        public List<PXOpen> OpenTrades()
+        {
+            var list = new List<PXOpen>();
+            lock (gate)
+            {
+                if (!Running || inst == null) return list;
+                double pv = inst.MasterInstrument.PointValue;
+                bool fresh = LastPrice > 0 && (DateTime.Now - LastPriceTime).TotalSeconds < 120;
+                foreach (PXRuntime r in rt.Values.Where(x => x.InTrade).OrderBy(x => x.EntryTime))
+                {
+                    PXAccount a = AccountRow(r.Account);
+                    bool filled = r.ExitsPlaced && r.EntryPrice > 0;
+                    double stop = 0, target = 0;     // from the orders that are really working
+                    Account ac;
+                    if (accts.TryGetValue(r.Account, out ac))
+                        lock (ac.Orders)
+                            foreach (Order o in ac.Orders)
+                            {
+                                if (!Ours(o.Instrument) || o.OrderState == OrderState.Filled || o.OrderState == OrderState.Cancelled || o.OrderState == OrderState.Rejected || o.OrderState == OrderState.Unknown) continue;
+                                if (o.OrderType == OrderType.StopMarket || o.OrderType == OrderType.StopLimit) stop = o.StopPrice;
+                                else if (o.OrderType == OrderType.Limit) target = o.LimitPrice;
+                            }
+                    list.Add(new PXOpen
+                    {
+                        Account = r.Account, Firm = a == null ? "" : a.Firm, Side = r.Dir > 0 ? "LONG" : "SHORT", Qty = r.Qty, Filled = filled, HasPnl = filled && fresh,
+                        Entry = r.EntryPrice, Stop = stop, Target = target,
+                        Pnl = filled && fresh ? (LastPrice - r.EntryPrice) * r.Dir * r.Qty * pv : 0, Closing = FlattenedRecently(r.Account)
+                    });
+                }
+            }
+            return list;
+        }
+
+        // The Close button of one trade: closes the position and cancels its stop and target.
+        public string CloseOne(string account)
+        {
+            lock (gate)
+            {
+                PXRuntime r; Account ac;
+                if (!Running) return "Press Start first.";
+                if (!rt.TryGetValue(account, out r) || !accts.TryGetValue(account, out ac) || (!r.InTrade && IsFlat(ac))) return account + " has no open trade.";
+                if (ac.ConnectionStatus != ConnectionStatus.Connected) return account + " is not connected. Close it at the firm.";
+                PXStore.Log(account, "CLOSE pressed");
+                try { FlatAcct(ac); return account + ": closing the trade."; }
+                catch (Exception ex) { ErrorsToday++; lastFlatten.Remove(account); return account + " could not be closed: " + ex.Message; }
             }
         }
 
@@ -2191,9 +2352,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     int dir = RuleSignal(b, i);
                     if (dir != 0) RaiseAlert(dir, rule, "", c);
                 }
-                return;
             }
 
+            // The sessions' fair price and opening candle are followed under every rule, so you can switch rules at any time.
             foreach (PXSession s in sessions)
             {
                 SessState st;
@@ -2205,7 +2366,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 { st.Fair = o; st.FairTime = et.AddMinutes(-1); st.Set = true; st.Pending = false; st.OpenDir = c >= o ? 1 : -1; continue; }
                 if (t == s.FairBarTime) { st.Fair = c; st.FairTime = et; st.Set = true; st.Pending = true; st.OpenDir = 0; continue; }
                 if (st.Set && st.Pending) { st.OpenDir = c >= o ? 1 : -1; st.OpenBody = Math.Abs(c - o); st.Pending = false; continue; }
-                if (!live || !st.Set || st.OpenDir == 0) continue;
+                if (!live || !st.Set || st.OpenDir == 0 || (!IsAuto && rule != "FairValue")) continue;
                 if (t >= s.EndTime) { if (IsAuto) FlattenSession(s.Name); continue; }
                 if (t < s.FairBarTime || Paused) continue;
 
@@ -2288,6 +2449,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (result == "taken") { AlertsTaken++; takenSec += (DateTime.Now - a.At).TotalSeconds; } else AlertsMissed++;
             PXStore.LogSignal(a, result, account, LastPrice);
         }
+
+        // Another rule was picked: a signal of the old one no longer counts.
+        public void RuleChanged() { lock (gate) { EndAlert("rule changed", ""); } }
 
         // "Not this one" on the pop-up.
         public void DismissAlert(int id) { lock (gate) { if (alert != null && alert.Id == id) EndAlert("passed by you", ""); } }
@@ -2449,7 +2613,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 n.Qty = pl.Qty; n.StopPts = pl.StopPts; n.TgtPts = Math.Round(pl.TgtPts, 2); n.Rr = pl.Rr; n.Risk = pl.Qty * pl.StopPts * pv; n.Win = pl.Qty * pl.TgtPts * pv; n.Buffer = pl.Buffer;
                 n.Picked = n.Account == pinned;
                 n.BuyBlock = HedgeBlock(top.Item2, top.Item3, 1) ?? ""; n.SellBlock = HedgeBlock(top.Item2, top.Item3, -1) ?? "";
-                n.After = line.Skip(1).Take(3).Select(x => x.Item1.Account).ToList();
+                n.Line = line.Select(x => x.Item1.Account).ToList();
+                n.After = n.Line.Skip(1).Take(3).ToList();
                 return n;
             }
         }
@@ -2921,7 +3086,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 bool flat = IsFlat(ac);
                 if (EvalPassed(r, a, f, eq, flat, out why))
                 {
-                    PXStore.AddAction(1, "ACTIVATE FUNDED", r.Account, a.Firm, a.SizeK + "K eval passed (" + why + "). 1) Check the firm shows it passed. 2) Activate the funded account at the firm. 3) Accounts tab: State=Funded, StartBalance=new balance, CycleStart=today, tick Enabled.");
+                    PXStore.AddAction(1, "ACTIVATE FUNDED", r.Account, a.Firm, a.SizeK + "K eval passed (" + why + "). 1) Check the firm shows it passed. 2) Activate the funded account at the firm and connect it in NinjaTrader. 3) Select this line and press Fill it in.");
                     HaltAccount(r, ac, "eval passed"); return;
                 }
                 // target reached with a trade still open: close it to lock the pass in; the pass is checked again once flat
@@ -2955,7 +3120,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     {
                         r.PayoutAlerted = true;
                         string warn = (f.RulesVerified ?? "").Contains("UNVERIFIED-PAYOUT") ? " (payout rules unverified: check the firm page first)" : "";
-                        PXStore.AddAction(1, "REQUEST PAYOUT", r.Account, a.Firm, "Eligible up to $" + maxReq.ToString("F0") + warn + ". 1) Request the payout at the firm. 2) Accounts tab: StartBalance=new balance, CycleStart=today, PayoutsTaken+1, tick Enabled. 3) Log it in the Ledger tab.");
+                        PXStore.AddAction(1, "REQUEST PAYOUT", r.Account, a.Firm, "Eligible up to $" + maxReq.ToString("F0") + warn + ". 1) Request the payout at the firm. 2) Once it is paid, select this line and press Fill it in.");
                         HaltAccount(r, ac, "payout eligible"); return;
                     }
                 }
@@ -2966,7 +3131,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (cap > 0 && (thr <= 0 || thr > cap)) thr = cap;
                     if (thr > 0 && profit >= thr)
                     {
-                        PXStore.AddAction(1, "REQUEST PAYOUT", r.Account, a.Firm, "Profit $" + profit.ToString("F0") + " reached the payout threshold. 1) Request the payout at the firm. 2) Accounts tab: StartBalance=new balance, tick Enabled. 3) Log it in the Ledger tab.");
+                        PXStore.AddAction(1, "REQUEST PAYOUT", r.Account, a.Firm, "Profit $" + profit.ToString("F0") + " reached the payout threshold. 1) Request the payout at the firm. 2) Once it is paid, select this line and press Fill it in.");
                         HaltAccount(r, ac, "payout ready"); return;
                     }
                 }
@@ -3570,6 +3735,28 @@ namespace NinjaTrader.NinjaScript.AddOns
         Button buyBtn, sellBtn, skipBtn;
         TextBlock nextTitle, nextTrade, nextInfo, nextAfter, buyWhy, sellWhy, clickResult;
         Expander healthExp;
+        // open trades list: the rows stay and only their text changes, so a click is never lost to a refresh
+        class OpenRow { public Border Box; public TextBlock What, Money; public Button Close; }
+        readonly Dictionary<string, OpenRow> openRows = new Dictionary<string, OpenRow>();
+        StackPanel openPanel, openList;
+        TextBlock openHead;
+        int fastTicks;
+        // signal bar and small view
+        static readonly string[] RuleKeys = { "Placeholder", "FairValue", "Off" }, RuleNames = { "Test rule (no edge)", "NY open rule", "Off" };
+        ComboBox ruleBox;
+        CheckBox soundBox, popupBox;
+        bool syncing;
+        DockPanel dashDock;
+        FrameworkElement tradePanel;
+        WrapPanel tradeButtons;
+        Window small;
+        Point? smallAt;
+        // tables
+        System.Windows.Data.ListCollectionView settingsView;
+        Expander sessionsExp;
+        CheckBox allFirms;
+        readonly HashSet<PXFirm> newFirms = new HashSet<PXFirm>();
+        DataGrid accountGrid;
         // signal alert
         TextBlock signalText;
         Border tradeCard;
@@ -3603,7 +3790,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             fast = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
             fast.Tick += (s, e) => { try { WatchAlert(); } catch (Exception ex) { PXStore.Log("engine", "alert window " + ex.Message); } };
             fast.Start();
-            Closed += (s, e) => { timer.Stop(); fast.Stop(); ClosePopup(); if (opt != null) opt.Cancel = true; };
+            Closed += (s, e) => { timer.Stop(); fast.Stop(); ClosePopup(); if (small != null) { Window w = small; small = null; w.Close(); } if (opt != null) opt.Cancel = true; };
             Refresh();
         }
 
@@ -3786,7 +3973,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ---------------- Dashboard
         UIElement BuildDashboard()
         {
-            var dock = new DockPanel();
+            var dock = dashDock = new DockPanel();
 
             var bsp = new StackPanel { Margin = new Thickness(14, 8, 14, 8) };
             bannerText = new TextBlock { FontSize = 26, FontWeight = FontWeights.Bold, Foreground = System.Windows.Media.Brushes.White, Text = "STOPPED" };
@@ -3805,13 +3992,21 @@ namespace NinjaTrader.NinjaScript.AddOns
                     PXEngine.I.Kill();
             }, "Emergency: closes all positions and halts every account.", Red));
             top.Children.Add(new Separator { Width = 16, Visibility = Visibility.Hidden });
-            top.Children.Add(Btn("Open data folder", (s, e) => { try { System.Diagnostics.Process.Start(PXStore.Dir); } catch { } }, "Logs, CSV files and state are here."));
+            BuildSignalBar(top);
             DockPanel.SetDock(top, Dock.Top);
             dock.Children.Add(top);
 
-            FrameworkElement trade = BuildTradePanel();
+            FrameworkElement trade = tradePanel = BuildTradePanel();
             DockPanel.SetDock(trade, Dock.Top);
             dock.Children.Add(trade);
+
+            openPanel = new StackPanel { Margin = new Thickness(4, 0, 4, 2), Visibility = Visibility.Collapsed };
+            openHead = new TextBlock { FontSize = 14, FontWeight = FontWeights.Bold, Foreground = White, Margin = new Thickness(6, 4, 6, 2) };
+            openList = new StackPanel();
+            openPanel.Children.Add(openHead);
+            openPanel.Children.Add(new ScrollViewer { Content = openList, MaxHeight = 170, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            DockPanel.SetDock(openPanel, Dock.Top);
+            dock.Children.Add(openPanel);
 
             cards = new WrapPanel { Margin = new Thickness(2) };
             DockPanel.SetDock(cards, Dock.Top);
@@ -3826,10 +4021,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             var legend = new WrapPanel { Margin = new Thickness(6, 0, 6, 2) };
             foreach (var kv in new[] { Tuple.Create("ready", RowGreen), Tuple.Create("in a trade", RowBlue), Tuple.Create("paused", RowYellow), Tuple.Create("offline", RowOrange), Tuple.Create("halted - see To-Do", RowRed), Tuple.Create("disabled", RowGrey) })
                 legend.Children.Add(new Border { Background = kv.Item2, Margin = new Thickness(3), Padding = new Thickness(8, 2, 8, 2), CornerRadius = new CornerRadius(3), Child = new TextBlock { Text = kv.Item1, Foreground = Ink } });
+            legend.Children.Insert(0, new Border { Background = RowGreen, BorderBrush = Blue, BorderThickness = new Thickness(2), Margin = new Thickness(3), Padding = new Thickness(6, 0, 6, 0), CornerRadius = new CornerRadius(3),
+                Child = new TextBlock { Text = "\u25B6 next in line", Foreground = Ink, FontWeight = FontWeights.Bold } });
             DockPanel.SetDock(legend, Dock.Top);
             dock.Children.Add(legend);
 
             dashGrid = NewGrid(false);
+            dashGrid.Columns.Add(TCol("In line", "Line", "NEXT = takes your next trade, then 2, 3 and so on. Order: Priority (Accounts tab), then fewest trades today, then funded before evals, then name. Blank = cannot trade now."));
             dashGrid.Columns.Add(TCol("Account", "Account"));
             dashGrid.Columns.Add(TCol("Firm", "Firm"));
             dashGrid.Columns.Add(TCol("Phase", "State", "Eval or Funded"));
@@ -3851,6 +4049,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 e.Row.Background = st.StartsWith("HALTED: disabled") ? RowGrey : st.StartsWith("HALTED") ? RowRed : st == "offline" ? RowOrange
                     : st == "IN TRADE" ? RowBlue : st.StartsWith("paused") ? RowYellow : RowGreen;
                 e.Row.Foreground = Ink;
+                e.Row.BorderBrush = d.IsNext ? Blue : null; e.Row.BorderThickness = new Thickness(d.IsNext ? 3 : 0); e.Row.FontWeight = d.IsNext ? FontWeights.Bold : FontWeights.Normal;
             };
             dock.Children.Add(dashGrid);
             return dock;
@@ -3885,6 +4084,136 @@ namespace NinjaTrader.NinjaScript.AddOns
             return new DataGridTemplateColumn { Header = Head("Today $", "Profit or loss since today's start (18:00 ET)"), CellTemplate = new DataTemplate { VisualTree = tx } };
         }
 
+        // ---------------- signal bar
+        void BuildSignalBar(Panel top)
+        {
+            top.Children.Add(new TextBlock { Text = "Signal rule", Foreground = White, Margin = new Thickness(6, 9, 4, 4) });
+            ruleBox = new ComboBox { ItemsSource = RuleNames, Width = 160, Margin = new Thickness(0, 4, 8, 4), ToolTip = "What U7 watches for you. Test rule = only for trying out the alerts on sim. You can switch at any time." };
+            soundBox = new CheckBox { Content = "Sound", Foreground = White, Margin = new Thickness(4, 9, 8, 4) };
+            popupBox = new CheckBox { Content = "Pop-up", Foreground = White, Margin = new Thickness(4, 9, 8, 4) };
+            SyncSignalBar();
+            ruleBox.SelectionChanged += (s, e) =>
+            {
+                if (syncing || ruleBox.SelectedIndex < 0) return;
+                SetSetting("SignalRule", RuleKeys[ruleBox.SelectedIndex]);
+                PXEngine.I.RuleChanged();
+                Refresh();
+            };
+            soundBox.Click += (s, e) => SetSetting("SignalSound", soundBox.IsChecked == true ? "true" : "false");
+            popupBox.Click += (s, e) => SetSetting("SignalPopup", popupBox.IsChecked == true ? "true" : "false");
+            top.Children.Add(ruleBox); top.Children.Add(soundBox); top.Children.Add(popupBox);
+            top.Children.Add(Btn("Try the alert", (s, e) => ShowPopup(null), "Shows the pop-up and plays the BUY sound, so you can set the volume and drag the window where you want it. Sends nothing."));
+            top.Children.Add(Btn("Small view", (s, e) => ShowSmall(), "Only the signal, the next trade and the two buttons, on top of your other windows. Close it to come back here.", Blue));
+        }
+
+        // Shows what the settings say, also after a change on the Settings tab.
+        void SyncSignalBar()
+        {
+            if (ruleBox == null) return;
+            syncing = true;
+            try
+            {
+                bool auto = PXEngine.IsAuto;
+                if (!ruleBox.IsDropDownOpen) ruleBox.SelectedIndex = Array.IndexOf(RuleKeys, PXEngine.AlertRule);
+                ruleBox.IsEnabled = !auto;
+                soundBox.IsChecked = PXStore.B("SignalSound", true); popupBox.IsChecked = PXStore.B("SignalPopup", true);
+            }
+            finally { syncing = false; }
+        }
+
+        // Saves one setting at once, without the other unsaved changes in your tables.
+        void SetSetting(string key, string value)
+        {
+            lock (PXStore.Gate)
+            {
+                PXSetting row = PXStore.Settings.FirstOrDefault(x => x.Key == key);
+                if (row == null) return;
+                row.Value = value;
+                PXSetting shownRow = settings.FirstOrDefault(x => x.Key == key);
+                if (shownRow != null) shownRow.Value = value;
+                PXCsv.Save("Settings.csv", PXStore.Settings);
+            }
+            RefreshSettingsView();
+        }
+
+        void RefreshSettingsView()
+        {
+            if (settingsView == null) return;
+            if (sessionsExp != null) sessionsExp.Visibility = FairRows ? Visibility.Visible : Visibility.Collapsed;
+            if (!settingsView.IsEditingItem && !settingsView.IsAddingNew) settingsView.Refresh();
+        }
+        static bool FairRows { get { return PXEngine.IsAuto || PXEngine.AlertRule == "FairValue"; } }
+
+        // ---------------- small view: the same trade panel, moved to a small window on top of the others
+        void ShowSmall()
+        {
+            if (small != null) { small.Activate(); return; }
+            ClosePopup();
+            int at = dashDock.Children.IndexOf(tradePanel);
+            dashDock.Children.Remove(tradePanel);
+            SetSmall(true);
+            var w = new Window { Title = "U7", Content = tradePanel, Width = 640, SizeToContent = SizeToContent.Height, WindowStyle = WindowStyle.ToolWindow, Topmost = true, Background = B(45, 45, 48),
+                WindowStartupLocation = WindowStartupLocation.Manual, Left = smallAt.HasValue ? smallAt.Value.X : SystemParameters.WorkArea.Right - 660, Top = smallAt.HasValue ? smallAt.Value.Y : SystemParameters.WorkArea.Top + 20 };
+            WindowState before = WindowState;
+            w.Closing += (s, e) =>
+            {
+                smallAt = new Point(w.Left, w.Top);
+                w.Content = null;
+                if (small == null) return;           // U7 itself is closing
+                small = null;
+                SetSmall(false);
+                dashDock.Children.Insert(at, tradePanel);
+                WindowState = before;
+                Activate();
+                Refresh();
+            };
+            small = w;
+            w.Show();
+            WindowState = WindowState.Minimized;
+            RefreshNext();
+        }
+
+        void SetSmall(bool on)
+        {
+            Visibility v = on ? Visibility.Collapsed : Visibility.Visible;
+            nextInfo.Tag = on ? "small" : null; nextAfter.Visibility = v;
+            foreach (UIElement x in tradeButtons.Children) if (x is Button && x != skipBtn) x.Visibility = v;
+            foreach (Button b in new[] { buyBtn, sellBtn }) { b.Width = on ? 130 : 190; b.FontSize = on ? 24 : 30; }
+            buyWhy.MaxWidth = sellWhy.MaxWidth = on ? 130 : 190;
+        }
+
+        // ---------------- open trades
+        void RefreshOpen()
+        {
+            List<PXOpen> open = PXEngine.I.OpenTrades();
+            foreach (string gone in openRows.Keys.Where(k => !open.Any(o => o.Account == k)).ToList()) { openList.Children.Remove(openRows[gone].Box); openRows.Remove(gone); }
+            foreach (PXOpen o in open)
+            {
+                OpenRow r;
+                if (!openRows.TryGetValue(o.Account, out r))
+                {
+                    string acc = o.Account;
+                    r = new OpenRow { What = new TextBlock { Foreground = Ink, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap },
+                        Money = new TextBlock { FontSize = 16, FontWeight = FontWeights.Bold, Width = 110, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 10, 0) } };
+                    r.Close = Btn("Close", (s, e) => { clickResult.Text = DateTime.Now.ToString("HH:mm:ss") + "  " + PXEngine.I.CloseOne(acc); clickResult.Foreground = Grey; RefreshOpen(); }, "Closes this trade at the market price now and cancels its stop and target.", Red);
+                    r.Close.Focusable = false;
+                    var d = new DockPanel { Margin = new Thickness(10, 2, 4, 2) };
+                    DockPanel.SetDock(r.Close, Dock.Right); DockPanel.SetDock(r.Money, Dock.Right);
+                    d.Children.Add(r.Close); d.Children.Add(r.Money); d.Children.Add(r.What);
+                    r.Box = new Border { Child = d, Background = RowBlue, CornerRadius = new CornerRadius(3), Margin = new Thickness(2) };
+                    openRows[acc] = r; openList.Children.Add(r.Box);
+                }
+                r.What.Text = o.Account + " (" + o.Firm + ")   " + o.Side + " " + o.Qty + (o.Filled ? " from " + o.Entry.ToString("0.##") + (o.Stop > 0 ? "   stop " + o.Stop.ToString("0.##") : "   NO STOP SEEN") + (o.Target > 0 ? "   target " + o.Target.ToString("0.##") : "") : "   waiting for the fill");
+                r.Money.Text = o.HasPnl ? Money(o.Pnl) : "-";
+                r.Money.Foreground = o.Pnl >= 0 ? Green : Red;
+                r.Close.IsEnabled = !o.Closing; r.Close.Content = o.Closing ? "Closing..." : "Close";
+            }
+            openPanel.Visibility = open.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            openHead.Text = "Open trades: " + open.Count + (open.Any(o => o.HasPnl) ? ", together " + Money(open.Sum(o => o.Pnl)) + " before commission" : "");
+        }
+
+        static string Money(double v) { return (v >= 0 ? "+$" : "-$") + Math.Abs(v).ToString("N0"); }
+
         // ---------------- trade panel: SELL | Next up | BUY
         // The buttons cannot take keyboard focus, so Space or Enter never places a trade.
         static Button BigBtn(string text, System.Windows.Media.Brush bg, RoutedEventHandler h, string tip)
@@ -3917,17 +4246,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             nextTrade = new TextBlock { FontSize = 16, FontWeight = FontWeights.Bold, Foreground = Blue, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 3) };
             nextInfo = new TextBlock { Foreground = Grey, TextWrapping = TextWrapping.Wrap };
             nextAfter = new TextBlock { Foreground = Grey, TextWrapping = TextWrapping.Wrap };
-            var row = new WrapPanel();
-            skipBtn = Btn("Skip to the next account", (s, e) => { if (shown != null) PXEngine.I.SkipNext(shown.Account); RefreshNext(); }, "Moves this account to the back of the line. Skips are forgotten after your next trade.");
+            var row = tradeButtons = new WrapPanel();
+            skipBtn = Btn("Skip to the next account", (s, e) => { if (shown != null) PXEngine.I.SkipNext(shown.Account); Refresh(); }, "Moves this account to the back of the line. Skips are forgotten after your next trade.");
             row.Children.Add(skipBtn);
             row.Children.Add(Btn("Use the selected account", (s, e) =>
             {
                 PXDash d = dashGrid.SelectedItem as PXDash;
                 clickResult.Text = d == null ? "Select an account row in the table below first." : PXEngine.I.Pick(d.Account);
                 clickResult.Foreground = Grey;
-                RefreshNext();
+                Refresh();
             }, "Puts the row you selected in the table below first in line, for one trade."));
-            row.Children.Add(Btn("Try the alert", (s, e) => ShowPopup(null), "Shows the pop-up and plays the BUY sound, so you can set the volume and drag the window where you want it. Sends nothing."));
             clickResult = new TextBlock { FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(6, 9, 4, 4) };
             row.Children.Add(clickResult);
             foreach (UIElement x in new UIElement[] { signalText, nextTitle, nextTrade, nextInfo, nextAfter, row }) mid.Children.Add(x);
@@ -3944,13 +4272,15 @@ namespace NinjaTrader.NinjaScript.AddOns
             string msg = PXEngine.I.ManualTrade(dir, shown, alertId);
             clickResult.Text = DateTime.Now.ToString("HH:mm:ss") + "  " + msg;
             clickResult.Foreground = msg.StartsWith("Nothing sent") ? Red : Green;
-            RefreshNext();
+            Refresh();
+            RefreshOpen();
             return msg;
         }
 
-        // ---------------- signal alert: runs 4 times a second, does nothing while there is no signal
+        // ---------------- signal alert and open trades: runs 4 times a second
         void WatchAlert()
         {
+            if (fastTicks++ % 2 == 0) RefreshOpen();
             PXAlert a = PXEngine.I.Alert;
             int id = a == null ? 0 : a.Id, was = seen == null ? 0 : seen.Id;
             if (id != was)
@@ -3960,7 +4290,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Refresh();
                 if (a != null && Interlocked.Exchange(ref popupFor, a.Id) != a.Id)
                 {
-                    if (PXStore.B("SignalPopup", true)) ShowPopup(a); else if (PXStore.B("SignalSound", true)) Beep(a.Dir);
+                    if (PXStore.B("SignalPopup", true) && small == null) ShowPopup(a);   // the small view is on top already else if (PXStore.B("SignalSound", true)) Beep(a.Dir);
                 }
             }
             if (a != null)
@@ -4083,6 +4413,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (popup != null && !popSample && popClose == DateTime.MaxValue) popTrade.Text = ok ? n.Account + "   (" + n.Firm + ", " + n.State + ")\n" + nextTrade.Text : n.Block;
             nextInfo.Text = n.Block.Length > 0 ? n.Block : n.Stage + ": " + n.Why + ". Room to the drawdown floor $" + n.Buffer.ToString("N0") + (n.Note.Length > 0 ? ". " + n.Note : "") + ".";
             nextInfo.Foreground = n.Block.Length > 0 ? Red : Grey;
+            nextInfo.Visibility = nextInfo.Tag != null && n.Block.Length == 0 ? Visibility.Collapsed : Visibility.Visible;   // small view: only if something is wrong
             nextInfo.ToolTip = has ? "Rule used: " + n.Rule : null;
             nextAfter.Text = has ? n.Ready + " account(s) ready" + (n.After.Count > 0 ? ", then " + string.Join(", ", n.After.ToArray()) : "") + (n.Others.Length > 0 ? "   \u00b7   not ready: " + n.Others : "") : "";
         }
@@ -4185,6 +4516,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                     PXCsv.Save("Todo.csv", PXStore.Todos);
                 }
             }, "Select one or more rows first (Ctrl/Shift for several).", Green));
+            top.Children.Add(Btn("Fill it in\u2026", (s, e) =>
+            {
+                PXTodoRow t = todoGrid.SelectedItem as PXTodoRow;
+                string act = t != null && t.Src != null ? t.Src.Action : "";
+                if (act != "ACTIVATE FUNDED" && act != "REQUEST PAYOUT") { MessageBox.Show("Select an ACTIVATE FUNDED or REQUEST PAYOUT line first.", "U7", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+                PhaseDialog(accounts.FirstOrDefault(a => a.Account == t.Src.Account), act == "REQUEST PAYOUT");
+            }, "For a passed eval or a paid payout: updates the account row and the Ledger, and ticks the to-do off.", Blue));
             top.Children.Add(new TextBlock { Text = "Group by", Margin = new Thickness(14, 9, 4, 4) });
             todoGroup = new ComboBox { Width = 100, Margin = new Thickness(0, 4, 4, 4), ItemsSource = new[] { "None", "Action", "Firm", "Account" }, SelectedIndex = 1 };
             todoGroup.SelectionChanged += (s, e) => RefreshTodo();
@@ -4319,7 +4657,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ---------------- Accounts
         UIElement BuildAccounts()
         {
-            var g = NewGrid(true);
+            var g = accountGrid = NewGrid(true);
             g.FrozenColumnCount = 1;
             g.Columns.Add(KCol("On", "Enabled", "Tick to put this account in line for trades"));
             g.Columns.Add(TCol("Account (NinjaTrader name)", "Account"));
@@ -4349,7 +4687,109 @@ namespace NinjaTrader.NinjaScript.AddOns
                 e.Row.Background = !a.Enabled ? RowGrey : string.IsNullOrEmpty(a.Firm) ? RowRed : RowGreen;
             };
             var import = Btn("⇩  Import from NinjaTrader", (s, e) => ImportAccounts(), "Adds a row for every NinjaTrader account that isn't listed yet (rows start switched off).", Blue);
-            return Editor(accounts, () => new PXAccount(), g, "Green = on and ready · Red = on but no firm picked · Grey = off. Hover a column title for what it means.", import);
+            Func<bool, RoutedEventHandler> phase = paid => (s, e) =>
+            {
+                PXAccount a = g.SelectedItem as PXAccount;
+                if (a == null) MessageBox.Show("Select the account's row first.", "U7", MessageBoxButton.OK, MessageBoxImage.Information); else PhaseDialog(a, paid);
+            };
+            var passed = Btn("Eval passed\u2026", phase(false), "Select the eval's row first. Sets up the funded account and logs the activation fee.", Blue);
+            var paidBtn = Btn("Payout taken\u2026", phase(true), "Select the funded account's row first. Starts the next payout cycle and logs the payout.", Blue);
+            // rarely needed columns: hidden, unless one of them is in use
+            var rare = g.Columns.Where(c => new[] { "ProfitTarget", "PayoutThreshold", "InitialBalance", "ForceStage", "MaxTradesPerSession", "Sessions", "StartOffsetMin" }.Contains(PathOf(c))).ToList();
+            var more = new CheckBox { Content = "Show more columns", Foreground = White, Margin = new Thickness(10, 9, 4, 4), ToolTip = "Own profit target, payout goal, initial balance and test stage",
+                IsChecked = accounts.Any(a => a.ProfitTarget > 0 || a.PayoutThreshold > 0 || a.InitialBalance > 0 || !string.IsNullOrEmpty(a.ForceStage)) };
+            Action showRare = () => { foreach (DataGridColumn c in rare) c.Visibility = more.IsChecked == true ? Visibility.Visible : Visibility.Collapsed; };
+            more.Click += (s, e) => showRare();
+            showRare();
+            return Editor(accounts, () => new PXAccount(), g, "Green = on and ready · Red = on but no firm picked · Grey = off. Hover a column title for what it means.", import, passed, paidBtn, more);
+        }
+
+        static string PathOf(DataGridColumn c)
+        {
+            var t = c as DataGridBoundColumn; var k = c as DataGridComboBoxColumn;
+            var b = (t != null ? t.Binding : k != null ? k.SelectedItemBinding : null) as System.Windows.Data.Binding;
+            return b == null || b.Path == null ? "" : b.Path.Path;
+        }
+
+        // "Eval passed" (paid = false) or "Payout taken" (paid = true) for one account.
+        void PhaseDialog(PXAccount a, bool paid)
+        {
+            if (a == null) { MessageBox.Show("That account is no longer on the Accounts tab.", "U7", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+            if (paid != "Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase))
+            { MessageBox.Show(a.Account + " is " + (paid ? "not funded yet. Use Eval passed." : "already funded. Use Payout taken."), "U7", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+            if (PXEngine.I.HasOpenTrade(a.Account)) { MessageBox.Show(a.Account + " has an open trade. Close it first.", "U7", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+            PXFirm f = firms.FirstOrDefault(x => x.Firm == a.Firm);
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            var w = new Window { Title = "U7 - " + (paid ? "payout taken" : "eval passed"), Width = 470, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this, ResizeMode = ResizeMode.NoResize, Background = CardBg };
+            var sp = new StackPanel { Margin = new Thickness(14) };
+            Action<string, FrameworkElement> field = (label, box) => { sp.Children.Add(new TextBlock { Text = label, Foreground = Ink, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 2) }); sp.Children.Add(box); };
+            sp.Children.Add(new TextBlock { Text = a.Account + "   (" + a.Firm + ")", FontWeight = FontWeights.Bold, FontSize = 15, Foreground = Ink });
+            var balance = new TextBox(); var money = new TextBox(); var received = new TextBox(); ComboBox name = null;
+            double now = PXEngine.EquityNow(a.Account);
+            if (paid)
+            {
+                double max = PXEngine.I.PayoutMax(a), split = f != null && f.SplitPct > 0 ? f.SplitPct / 100 : 1;
+                money.TextChanged += (s, e) => { double v; if (Num(money.Text, out v)) received.Text = (v * split).ToString("0.00", inv); };
+                if (max > 0) money.Text = Math.Floor(max).ToString("0", inv);
+                balance.Text = now > 0 ? now.ToString("0.00", inv) : "";
+                field("Payout you requested $", money);
+                field("Your share $ (" + (split * 100).ToString("0") + "%), goes into the Ledger", received);
+                field("Balance after the payout $. Wait until NinjaTrader shows the lower balance" + (now > 0 ? "; it shows $" + now.ToString("N2") + " now." : "."), balance);
+            }
+            else
+            {
+                // NinjaTrader accounts that are not in use yet; most firms give the funded account a new name
+                var names = new List<string> { a.Account };
+                try { lock (Account.All) foreach (Account x in Account.All) if (!x.Name.StartsWith("Playback") && !accounts.Any(y => y.Enabled && y.Account == x.Name) && !names.Contains(x.Name)) names.Add(x.Name); } catch { }
+                name = new ComboBox { ItemsSource = names, SelectedIndex = 0 };
+                Action fill = () => { string n = name.SelectedItem as string; double eq = PXEngine.EquityNow(n); balance.Text = (eq > 0 ? eq : PXRisk.InitialBalance(a)).ToString("0.00", inv); };
+                name.SelectionChanged += (s, e) => fill();
+                fill();
+                money.Text = f != null ? f.ActivationFee.ToString("0.00", inv) : "0";
+                field("Funded account in NinjaTrader. Pick the new name if the firm gave you a new account.", name);
+                field("Its balance now $", balance);
+                field("Activation fee you paid $ (0 = none), goes into the Ledger", money);
+            }
+            var msg = new TextBlock { Foreground = Red, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+            sp.Children.Add(msg);
+            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            row.Children.Add(Btn("Cancel", (s, e) => w.Close()));
+            row.Children.Add(Btn("Save", (s, e) =>
+            {
+                double bal, m;
+                if (!Num(balance.Text, out bal) || !Num(paid ? received.Text : money.Text, out m)) { msg.Text = "Enter the amounts as numbers, e.g. 1250.00."; return; }
+                if (PXEngine.I.HasOpenTrade(a.Account)) { msg.Text = "It has an open trade. Close it first."; return; }
+                string to = paid ? a.Account : ((name.SelectedItem as string) ?? "").Trim();
+                string err = paid ? PXPhase.Paid(ledger, a, f, m, bal) : PXPhase.Passed(accounts, ledger, a, to, bal, m);
+                if (err.Length > 0) { msg.Text = err; return; }
+                PXEngine.I.NewPhase(to);
+                SaveAndApply();
+                PXPhase.TickOff(paid ? "REQUEST PAYOUT" : "ACTIVATE FUNDED", a.Account, a.Firm);
+                try { accountGrid.Items.Refresh(); } catch { }
+                w.Close();
+                statusText.Text = paid ? "Payout " + a.PayoutsTaken + " saved for " + a.Account + (a.Enabled ? ". The next cycle starts now." : ". That was its last payout, so the account is switched off.")
+                    : to + " is set up as funded" + (to != a.Account ? ". " + a.Account + " is switched off." : ".");
+                Refresh();
+            }, null, Green));
+            sp.Children.Add(row);
+            w.Content = sp;
+            w.ShowDialog();
+        }
+
+        static bool Num(string text, out double v)
+        {
+            return double.TryParse((text ?? "").Replace("$", "").Replace(",", "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v);
+        }
+
+        // Firms tab: only the rows your accounts use, plus rows you just added. All rows while no account has a firm.
+        void RefreshFirmView()
+        {
+            if (allFirms == null) return;
+            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(firms) as System.Windows.Data.ListCollectionView;
+            if (view == null || view.IsEditingItem || view.IsAddingNew) return;
+            var used = new HashSet<string>(accounts.Where(a => !string.IsNullOrEmpty(a.Firm)).Select(a => a.Firm), StringComparer.OrdinalIgnoreCase);
+            if (allFirms.IsChecked == true || used.Count == 0) view.Filter = null;
+            else view.Filter = o => { PXFirm f = o as PXFirm; return f != null && (newFirms.Contains(f) || used.Contains(f.Firm ?? "")); };
         }
 
         // ---------------- Firms
@@ -4395,7 +4835,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 e.Row.Foreground = Ink;
                 e.Row.Background = f.IsBanned ? RowRed : f.AutoAllowed ? RowGreen : RowBlue;
             };
-            return Editor(firms, () => new PXFirm(), g, "Green = your clicks and automatic signals · Blue = your clicks only · Red = never traded. The notes column says where each row came from and when: check the firm's page before you buy.");
+            allFirms = new CheckBox { Content = "Show all firms", Foreground = White, Margin = new Thickness(10, 9, 4, 4), ToolTip = "Off = only the firm plans your accounts use" };
+            allFirms.Click += (s, e) => { try { g.CommitEdit(DataGridEditingUnit.Row, true); } catch { } RefreshFirmView(); };
+            g.IsVisibleChanged += (s, e) => { if (g.IsVisible) RefreshFirmView(); };
+            return Editor(firms, () => { var x = new PXFirm(); newFirms.Add(x); return x; }, g, "Green = your clicks and automatic signals · Blue = your clicks only · Red = never traded. The notes column says where each row came from and when: check the firm's page before you buy.", allFirms);
         }
 
         // ---------------- Risk & RR
@@ -4636,9 +5079,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             info.ElementStyle = wrap;
             g.Columns.Add(info);
             g.RowHeight = double.NaN;
-            var view = new System.Windows.Data.ListCollectionView(settings);
-            bool auto = PXEngine.IsAuto || PXEngine.AlertRule == "FairValue";
-            view.Filter = o => { string gr = ((PXSetting)o).Group; return !gr.StartsWith("9") && (auto || !gr.StartsWith("6")); };
+            var view = settingsView = new System.Windows.Data.ListCollectionView(settings);
+            view.Filter = o => { string gr = ((PXSetting)o).Group; return !gr.StartsWith("9") && (FairRows || !gr.StartsWith("6")); };
             view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription("Group"));
             string xaml = "<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
                 "<TextBlock FontWeight='Bold' FontSize='13' Margin='4,10,4,2' Text='{Binding Name}'/></DataTemplate>";
@@ -4647,6 +5089,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             var main = new DockPanel();
             var top = new WrapPanel();
             top.Children.Add(Btn("✔  Save & apply", (s, e) => SaveAndApply(), "Saves settings and sessions and gives them to the running engine.", Green));
+            top.Children.Add(Btn("Open data folder", (s, e) => { try { System.Diagnostics.Process.Start(PXStore.Dir); } catch { } }, "Logs, CSV files and state are here."));
             top.Children.Add(Label("Change a Value, then Save & apply. Instrument changes need Stop then Start.", 12, false, Soft));
             DockPanel.SetDock(top, Dock.Top);
             main.Children.Add(top);
@@ -4663,9 +5106,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             DockPanel.SetDock(dangerBox, Dock.Bottom);
             main.Children.Add(dangerBox);
 
-            if (auto)
             {
-                // sessions
+                // sessions of the FairValue rule
                 var sg = NewGrid(true);
                 sg.Columns.Add(TCol("Session", "Name"));
                 sg.Columns.Add(KCol("On", "Enabled"));
@@ -4682,6 +5124,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 sg.ItemsSource = sessionRows;
                 sdock.Children.Add(sg);
                 var sexp = new Expander { Header = "Sessions of the FairValue signals", Content = sdock, Margin = new Thickness(4) };
+                sessionsExp = sexp; sexp.Visibility = FairRows ? Visibility.Visible : Visibility.Collapsed;
                 DockPanel.SetDock(sexp, Dock.Bottom);
                 main.Children.Add(sexp);
             }
@@ -4805,6 +5248,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             saveState.Text = "✓  Saved " + DateTime.Now.ToString("HH:mm:ss") + (PXEngine.I.Running ? " and applied to the running engine" : "");
             saveState.Foreground = Green;
             RefreshLedger();
+            RefreshSettingsView();
+            RefreshFirmView();
         }
 
         void Refresh()
@@ -4851,6 +5296,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 dashTab.Header = "  " + (!e.Running ? "○" : level == 2 || e.Paused ? "✖" : level == 1 ? "▲" : "●") + " Dashboard  ";
 
                 var snap = e.Snapshot();
+                foreach (PXDash d in snap)
+                {
+                    int at = shown == null ? -1 : shown.Line.IndexOf(d.Account);
+                    d.IsNext = at == 0; d.Line = at == 0 ? "\u25B6 NEXT" : at > 0 ? (at + 1).ToString() : "";
+                }
+                SyncSignalBar();
                 var selected = dashGrid.SelectedItem as PXDash;
                 dashGrid.ItemsSource = snap;
                 if (selected != null) dashGrid.SelectedItem = snap.FirstOrDefault(x => x.Account == selected.Account);
