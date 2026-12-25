@@ -1,4 +1,4 @@
-# U7 v17 - install and use
+# U7 v18 - install and use
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
