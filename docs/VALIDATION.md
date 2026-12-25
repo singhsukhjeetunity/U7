@@ -1,4 +1,4 @@
-# U7 v17 - how to check it (sim accounts only)
+# U7 v18 - how to check it (sim accounts only)
 
 Tick each box. If one fails, send the matching file from `Documents\NinjaTrader 8\U7\logs\` and a screenshot.
 Times are New York time.
