@@ -214,6 +214,9 @@ public static class T {
       Ok("used dropped row stays, unused ones go", PXStore.FindFirm("Tradeify Growth 25K") != null && PXStore.FindFirm("Topstep Combine 50K") == null && PXStore.FindFirm("E8 Signature 50K") == null);
       Ok("Tradeify is Manual only, Apex filled in", PXStore.FindFirm("Tradeify Select Flex 25K").Automation == "Manual only" && PXStore.FindFirm("Tradeify Growth 25K").Automation == "Manual only" && PXStore.FindFirm("Apex EOD 50K").PayoutCaps.StartsWith("1500"), PXStore.FindFirm("Tradeify Growth 25K").Automation);
       Ok("no firm twice", PXStore.Firms.GroupBy(x => x.Firm).All(g => g.Count() == 1), PXStore.Firms.Count);
+      Ok("v18: edited contract limit and note kept", PXStore.FindFirm("MFFU Rapid 25K").MaxContracts == 15 && PXStore.FindFirm("MFFU Pro 50K").RulesVerified == "2026-12-24 checked by me");
+      Ok("v18: untouched values updated", PXStore.FindFirm("MFFU Rapid 25K").EvalFee == 87 && PXStore.FindFirm("MFFU Rapid 50K").MaxContracts == 40 && PXStore.FindFirm("MFFU Pro 50K").FundedScaling == "3" && PXStore.FindFirm("Tradeify Select Flex 25K").PayoutLocksFloor && PXStore.S("HedgeCrossFirm", "") == "Lucid;FTMO");
+      Ok("v18: only the edited rows keep an old note", PXStore.Firms.Count(x => !(x.RulesVerified ?? "").StartsWith("2026-12-25")) == 2, string.Join(", ", PXStore.Firms.Where(x => !(x.RulesVerified ?? "").StartsWith("2026-12-25")).Select(x => x.Firm).ToArray()));
       Ok("old risk rows still count for any firm", PXStore.Rules.All(x => x.Firm == "") && PXRisk.FindRule("EVAL_START", 25, "Lucid Flex 25K").RiskValue == 0.33);
       PXStore.SaveAll();
     }

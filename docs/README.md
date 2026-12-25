@@ -44,8 +44,11 @@ The Firms tab holds only firms that connect to NinjaTrader. **Trading** column:
 Before trading Apex or Take Profit Trader, ask them in writing whether an order button that attaches the stop and target,
 and closes trades at a set time, is fine under their bot ban.
 
-The notes column says when and where each row was checked. Rows marked third-party come from review sites, because the
-firm's own page could not be read. Check the firm's page before you buy. Left out: Topstep and Alpha Futures (not on
+The notes column says when and where each row was checked. Every row was rechecked on the firm's own site on 2026-12-25; the
+note names what is still third-party (Lucid prices, Apex Intraday payouts, Bulenox payouts, some fees). Check the firm's page
+before you buy. An update of U7 changes a saved row only where it still holds the old built-in value; your own edits stay.
+Not enforced by U7: news bans (funded MFFU Rapid, Rapid EOD and Pro; TPT PRO around FOMC, NFP and CPI), trade-every-week rules,
+FTMO Growth's funded soft daily loss limit, new-profit and 7-day payout rules. Left out: Topstep and Alpha Futures (not on
 NinjaTrader), E8 (bans semi-automated tools), Earn2Trade, Funded Futures Network, Tradeify Growth (no longer sold).
 
 Newer columns: caps by payout number, payouts per account, minimum cycle profit, eval floor lock.
@@ -120,6 +123,9 @@ In Trades.csv your clicks have Strategy = Manual.
   data move) and `check_window.sh` (type check of the whole file, window included).
 
 ## History
+- v18: firm rules rechecked on the firms' own sites. Funded MFFU Pro counts a micro like a mini (3 / 6 / 9 micros), funded size
+  scaling at FTMO, Tradeify 100K/150K and TradeDay, floor lock after a Tradeify payout, payout buffers at BluSky, MFFU prices,
+  TradeDay 25K plans, account limits per plan, hedge guard also counts FTMO against other firms.
 - v17: open trades list with Close, next account highlighted, Eval passed and Payout taken buttons, signal bar, small view,
   shorter Accounts and Firms tabs. A payout no longer looks like a loss of that day.
 - v16: signal alerts (SignalRule, sound, pop-up, countdown, Signals.csv). Still nothing is sent without a click.

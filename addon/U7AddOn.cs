@@ -24,6 +24,7 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v18 (firm rules): every firm row rechecked on the firms' own sites on 2026-12-25; saved rows get the new values except where you edited them.
 // v17 (screen): list of open trades with live profit and a Close button, the account that is next stands out in the table,
 // "Eval passed" and "Payout taken" fill in the rows and the ledger, signal bar and small view on the Dashboard.
 // v16 (signal alerts): U7 reads the signal itself from the 1-minute bars (setting SignalRule) and tells you to press: sound,
@@ -429,7 +430,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "OneReversionPerSession", "true" }, // only one reversion per session across all accounts (JJ rule)
             new[] { "MaxTotalContracts", "0" },        // 0 = off; cap on total open contracts across accounts
             new[] { "HedgeGuard", "Firm" },            // v13.1: Firm = no opposite sides at one company (+ HedgeCrossFirm); All = none across any accounts; Off
-            new[] { "HedgeCrossFirm", "Lucid" },       // v13.1: companies whose rules also ban hedging against accounts at other firms (; separated)
+            new[] { "HedgeCrossFirm", "Lucid;FTMO" },       // v13.1: companies whose rules also ban hedging against accounts at other firms (; separated)
             new[] { "EvalConsistencyGuard", "true" },  // evals: stop new entries for the day when today's profit nears the consistency limit
             new[] { "EvalDayCapPct", "0.9" },          // ... at this share of (consistency % x target)
             new[] { "DailyLossGuardPct", "0.8" },      // stop an account at this share of the firm's daily loss limit
@@ -497,6 +498,78 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // v18: what the firms' own sites say on 2026-12-25. { plan, column, "size=built-in value of v17" }: a saved row gets the new
+        // built-in value only where it still holds the old one, so everything you changed yourself stays.
+        static readonly string[,] V18Old =
+        {
+            { "Lucid Flex", "MaxPayouts", "25K=0;50K=0;100K=0;150K=0" },
+            { "Tradeify Select Flex", "PayoutLocksFloor", "25K=False;50K=False;100K=False;150K=False" },
+            { "Tradeify Select Flex", "FundedScaling", "100K=;150K=" },
+            { "Tradeify Growth Gauntlet", "MaxPayouts", "25K=0;50K=0;100K=0;150K=0" },
+            { "Tradeify Growth Gauntlet", "PayoutLocksFloor", "25K=False;50K=False;100K=False;150K=False" },
+            { "MFFU Rapid", "EvalFee", "25K=0;50K=0;100K=0;150K=0" },
+            { "MFFU Rapid", "MaxContracts", "25K=20;50K=30;100K=60;150K=80" },
+            { "MFFU Rapid EOD", "EvalFee", "25K=0;50K=0" },
+            { "MFFU Pro", "EvalFee", "50K=0;100K=0" },
+            { "MFFU Pro", "FundedScaling", "50K=;100K=;150K=" },
+            { "MFFU Builder", "EvalFee", "25K=0;50K=0;100K=0;150K=0" },
+            { "FTMO Pro", "FundedScaling", "50K=;100K=;150K=" },
+            { "FTMO Growth", "FundedScaling", "50K=;100K=;150K=" },
+            { "FTMO Growth", "WinDayMin", "100K=250;150K=300" },
+            { "TPT Intraday", "EvalLockAbove", "25K=1500;50K=3000;150K=9000" },
+            { "TPT Classic", "EvalLockAbove", "25K=1500;50K=3000;150K=9000" },
+            { "TPT EOD", "EvalLockAbove", "25K=1500;50K=3000;150K=9000" },
+            { "TradeDay Fast Pass", "EvalFee", "50K=85;100K=149;150K=225" },
+            { "TradeDay Fast Pass", "MaxPayouts", "50K=0;100K=0;150K=0" },
+            { "TradeDay Fast Pass", "EvalLockAbove", "50K=3000;100K=6000;150K=9000" },
+            { "TradeDay Fast Pass", "FundedScaling", "50K=20;100K=30;150K=40" },
+            { "TradeDay Quick Pay", "EvalFee", "50K=59;100K=108;150K=162" },
+            { "TradeDay Quick Pay", "EvalLockAbove", "50K=3000;100K=6000;150K=9000" },
+            { "BluSky Orbit", "PayoutMin", "50K=500;100K=500;150K=500" },
+            { "BluSky Orbit", "BufferAbove", "50K=0;100K=0;150K=0" },
+            { "BluSky Orbit", "LockAbove", "50K=100;100K=100;150K=100" }
+        };
+
+        // Fingerprints (NoteHash) of the notes older versions wrote (the CSV turns , into ;), to tell them from notes you typed.
+        static readonly uint[] V18OldNotes =
+        {
+            0x02E7406A, 0x075344C3, 0x162649CF, 0x195BA599, 0x1CA94D54, 0x26596A4F, 0x2D238890, 0x30DB4CC8,
+            0x3DD4BC98, 0x3F38058D, 0x4872891C, 0x5A23F9BB, 0x5CAB307A, 0x6A87C116, 0x6C783AC8, 0x80C255F3,
+            0x8938042F, 0x946FFF99, 0x9857B3A0, 0xA785C58C, 0xB23DCDF9, 0xBE95E703, 0xCF4902F2, 0xE4997EC4,
+            0xF59C3497, 0xF8398121, 0xF858D146, 0xFB0A199B, 0xFB74EBFA
+        };
+
+        static uint NoteHash(string s)
+        {
+            uint h = 2166136261;
+            unchecked { foreach (char c in (s ?? "").Replace(',', ';')) h = (h ^ c) * 16777619; }
+            return h;
+        }
+
+        static void UpdateFirmsV18()
+        {
+            Dictionary<string, PXFirm> now = DefaultFirms().ToDictionary(x => x.Firm);
+            for (int i = 0; i < V18Old.GetLength(0); i++)
+            {
+                PropertyInfo p = typeof(PXFirm).GetProperty(V18Old[i, 1]);
+                foreach (string part in V18Old[i, 2].Split(';'))
+                {
+                    int eq = part.IndexOf('=');
+                    string name = V18Old[i, 0] + " " + part.Substring(0, eq);
+                    foreach (PXFirm ex in Firms)
+                        if (ex.Firm == name && Convert.ToString(p.GetValue(ex, null), CultureInfo.InvariantCulture) == part.Substring(eq + 1))
+                            p.SetValue(ex, p.GetValue(now[name], null), null);
+                }
+            }
+            foreach (PXFirm ex in Firms)
+            {
+                PXFirm d;
+                if (now.TryGetValue(ex.Firm ?? "", out d) && V18OldNotes.Contains(NoteHash(ex.RulesVerified))) ex.RulesVerified = d.RulesVerified;
+            }
+            PXSetting hedge = Settings.FirstOrDefault(x => x.Key == "HedgeCrossFirm");
+            if (hedge != null && (hedge.Value ?? "").Trim() == "Lucid") hedge.Value = "Lucid;FTMO";   // FTMO's ban counts other firms too
+        }
+
         public static void LoadOnce()
         {
             lock (Gate)
@@ -526,6 +599,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     MigrateV15();
                     Settings.Add(new PXSetting { Key = "MigratedV15", Value = "1" });
+                }
+                if (!Settings.Any(x => x.Key == "MigratedV18"))
+                {
+                    UpdateFirmsV18();
+                    Settings.Add(new PXSetting { Key = "MigratedV18", Value = "1" });
+                    moved = true;
                 }
                 foreach (PXFirm d in DefaultFirms())
                     if (!Firms.Any(x => x.Firm == d.Firm)) Firms.Add(d);
@@ -564,28 +643,32 @@ namespace NinjaTrader.NinjaScript.AddOns
         static List<PXFirm> DefaultFirms()
         {
             string ok = "Allowed", man = "Manual only";
-            string fs = "2026-12-23 firm site; ", tp = "2026-12-24 third-party; ";
-            string lf = fs + "LucidFlex, DLL-on price; payout 5 winning days, 50% of profit; prices third-party";
-            string lp = fs + "LucidPro, DLL-on price; no eval consistency; payout after clearing buffer; prices third-party";
+            string fs = "2026-12-25 firm site; ";
+            string lf = fs + "LucidFlex, 40% eval consistency; payout 5 winning days, 50% of profit; moves to a live account after 5 payouts; price and daily loss limit are the DLL-on version, both third-party";
+            string lp = fs + "LucidPro, DLL-on version; no eval consistency; payout after clearing buffer; price third-party; 25K daily loss limit: Lucid's pages say both none and $600, U7 uses $600";
             string ty = "; clicks are fine, a bot only if you use it at Tradeify alone; needs a trade every week";
-            string tsf = fs + "Select Flex; eval 40% consistency, min 3 days; funded no DLL; funded size 25K 10 then 20 from $1,500 profit" + ty;
-            string tgg = fs + "Growth Gauntlet; no eval consistency; soft DLL; funded 40% consistency; payout needs balance of initial + buffer" + ty;
-            string mre = fs + "Rapid EOD; EOD drawdown in eval AND funded; eval 30% consistency, min 4 days; no Tier 1 news trading when funded";
-            string mr = fs + "Rapid; eval 50% consistency, none when funded; funded drawdown is intraday trailing; no Tier 1 news trading when funded; daily payouts";
-            string mp = fs + "Pro; eval 50% consistency; drawdown fixed after first payout; first payout 14 days after first funded trade";
-            string mb = fs + "Builder; no eval consistency, 1 day; soft daily pause; funded 2+ trading days per cycle, best day <= 50%";
+            string tsf = fs + "Select Flex; eval 40% consistency, min 3 days; funded no DLL; a payout request locks the floor" + ty;
+            string tgg = fs + "Growth Gauntlet; no eval consistency; soft DLL; funded 40% consistency; payout needs balance of initial + buffer; a payout request locks the floor; closes after 5 payouts" + ty;
+            string mre = fs + "Rapid EOD; EOD drawdown in eval AND funded; eval 30% consistency, min 4 days; no Tier 1 news trading when funded; a trade every 7 days";
+            string mr = fs + "Rapid; eval 50% consistency, none when funded; funded drawdown is intraday trailing; no Tier 1 news trading when funded; daily payouts; a trade every 7 days";
+            string mp = fs + "Pro; eval 50% consistency; FUNDED LIMIT IS 3 / 6 / 9 MICROS (same number as minis); drawdown fixed after first payout; first payout 14 days after first funded trade; no Tier 1 news trading when funded";
+            string mb = fs + "Builder; no eval consistency, 1 day; soft daily pause; funded 2+ trading days per cycle, best day <= 50%; closes after 5 payouts; a trade every 7 days";
             string nf = fs + "Flex; 40% consistency in challenge only; account closes after 5 payouts";
             string nr = fs + "Rapid Pro; no eval consistency; 40% when funded; payout every 3 days; account closes after 5 payouts; no buying many challenges to sacrifice some";
             string nd = fs + "Rapid Daily; no consistency rule; payout daily once balance clears buffer; account closes after 5 payouts";
-            string fp = fs + "Pro; monthly subscription; eval best day <= 50%; hard DLL; 100% of profit withdrawable";
-            string fg = fs + "Growth; monthly subscription; eval best day <= 40%; funded DLL is soft";
-            string ax = tp + "bots and algorithms banned by Apex's own rules, every trade must be your own click; no eval consistency, no min days; price = no-activation-fee promo, changes often; " +
-                        "funded: 5 qualifying days, best day <= 50%, closes after 6 payouts; on Tradovate the eval floor never stops trailing; flat by 16:59 ET; max 20 funded";
-            string tt = tp + "bots banned by the firm's own rules, order-assist tools allowed; copiers only from its approved list; test 50% consistency, 3 days; PRO has no consistency and no winning days; " +
-                        "payout minimum $500 is U7's own choice; where the PRO floor stops is assumed (start balance); max 5 PRO";
-            string td = "2026-12-24 firm site + third-party; own-built tools only, no third-party bots, hedging banned; ";
-            string bo = tp + "Orbit; own bots allowed; no eval consistency; funded best day <= 40%, payout every 3 trading days; floor lock assumed at start + $100; max 3 funded";
-            string bx = tp + "Momentum EOD; own-built tools only; Rithmic only (NinjaTrader runs one Rithmic login at a time); no eval consistency; funded best day <= 35%; max 5 accounts";
+            string fp = fs + "Pro; monthly subscription; eval best day <= 50%; hard DLL; half of each payout must be new profit; hedging ban counts accounts at other firms";
+            string fg = fs + "Growth; monthly subscription; eval best day <= 40%; funded soft DLL $1,000 / $2,000 / $3,000 not enforced by U7; half of each payout must be new profit; hedging ban counts accounts at other firms";
+            string ab = "bots and algorithms banned, every trade must be your own click; no buying discounted evals to cycle through; no eval consistency, no min days, 30 days to pass; price third-party, changes often; " +
+                        "funded: 5 qualifying days, best day under 50%, closes after 6 payouts; on Tradovate the eval floor never stops trailing; max 20 funded";
+            string ax = fs + "EOD; " + ab;
+            string ai = "2026-12-25 firm site + third-party; Intraday; payout days and caps are third-party (page would not open); " + ab;
+            string tt = fs + "bots banned, tools that help place or manage your own trades allowed; test 50% consistency, 3 days, monthly price; PRO has no consistency and no winning days; " +
+                        "no open trade or order within 1 minute of FOMC, NFP and CPI; payout minimum $500 is U7's own choice";
+            string td = fs + "no third-party bots, no hedging across accounts; at most 50 micros on any size; ";
+            string tdf = td + "Fast Pass; eval 45% consistency, 3 days; moves to a live account at the 5th payout";
+            string tdq = td + "Quick Pay Intraday; eval 30% consistency, 5 days; funded no consistency, no cap; split 50% below $4,000 profit, 80% above; live review at $10,000 profit";
+            string bo = fs + "Orbit; no eval consistency, 30 days to pass; funded best day <= 40%, payout every 3 trading days, cap counts per 7 days; max 3 funded; price and bot rule third-party";
+            string bx = "2026-12-25 firm site (eval) + third-party (payouts, bot rule, max 5 accounts); Momentum EOD; Rithmic only (NinjaTrader runs one Rithmic login at a time); no eval consistency; funded best day <= 35%";
             var all = new List<PXFirm>
             {
                 F("Lucid", "Flex", 25, ok, 1250, 1000, 600, 20, 1000, 5, 100, 0, 500, 50, 0, 90, 54.20, lf),
@@ -604,19 +687,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                 F("Tradeify", "Growth Gauntlet", 50, man, 3000, 2000, 1250, 40, 1500, 0, 0, 40, 500, 0, 3000, 90, 95, tgg),
                 F("Tradeify", "Growth Gauntlet", 100, man, 6000, 3500, 2500, 80, 2000, 0, 0, 40, 1000, 0, 4500, 90, 170, tgg),
                 F("Tradeify", "Growth Gauntlet", 150, man, 9000, 5000, 3750, 120, 2500, 0, 0, 40, 1500, 0, 6500, 90, 269, tgg),
-                F("MFFU", "Rapid", 25, ok, 1500, 1000, 0, 20, 0, 0, 0, 0, 500, 0, 1100, 90, 0, mr),
-                F("MFFU", "Rapid", 50, ok, 3000, 2000, 0, 30, 0, 0, 0, 0, 500, 0, 2100, 90, 0, mr),
-                F("MFFU", "Rapid", 100, ok, 6000, 3000, 0, 60, 0, 0, 0, 0, 500, 0, 3100, 90, 0, mr),
-                F("MFFU", "Rapid", 150, ok, 9000, 4500, 0, 80, 0, 0, 0, 0, 500, 0, 4600, 90, 0, mr),
-                F("MFFU", "Rapid EOD", 25, ok, 1500, 1000, 0, 20, 0, 0, 0, 0, 500, 0, 1100, 90, 0, mre),
-                F("MFFU", "Rapid EOD", 50, ok, 3000, 2000, 0, 30, 0, 0, 0, 0, 500, 0, 2100, 90, 0, mre),
-                F("MFFU", "Pro", 50, ok, 3000, 2000, 0, 30, 0, 0, 0, 0, 1000, 0, 2100, 80, 0, mp),
-                F("MFFU", "Pro", 100, ok, 6000, 3000, 0, 60, 0, 0, 0, 0, 1000, 0, 3100, 80, 0, mp),
+                F("MFFU", "Rapid", 25, ok, 1500, 1000, 0, 30, 0, 0, 0, 0, 500, 0, 1100, 90, 87, mr),
+                F("MFFU", "Rapid", 50, ok, 3000, 2000, 0, 40, 0, 0, 0, 0, 500, 0, 2100, 90, 125, mr),
+                F("MFFU", "Rapid", 100, ok, 6000, 3000, 0, 80, 0, 0, 0, 0, 500, 0, 3100, 90, 214, mr),
+                F("MFFU", "Rapid", 150, ok, 9000, 4500, 0, 100, 0, 0, 0, 0, 500, 0, 4600, 90, 278, mr),
+                F("MFFU", "Rapid EOD", 25, ok, 1500, 1000, 0, 20, 0, 0, 0, 0, 500, 0, 1100, 90, 97, mre),
+                F("MFFU", "Rapid EOD", 50, ok, 3000, 2000, 0, 30, 0, 0, 0, 0, 500, 0, 2100, 90, 165, mre),
+                F("MFFU", "Pro", 50, ok, 3000, 2000, 0, 30, 0, 0, 0, 0, 1000, 0, 2100, 80, 159, mp),
+                F("MFFU", "Pro", 100, ok, 6000, 3000, 0, 60, 0, 0, 0, 0, 1000, 0, 3100, 80, 241, mp),
                 F("MFFU", "Pro", 150, ok, 9000, 4500, 0, 90, 0, 0, 0, 0, 1000, 0, 4600, 80, 0, mp),
-                F("MFFU", "Builder", 25, ok, 1500, 1000, 600, 20, 1000, 2, 0, 50, 250, 0, 1100, 80, 0, mb),
-                F("MFFU", "Builder", 50, ok, 3000, 2000, 1000, 40, 2000, 2, 0, 50, 500, 0, 2100, 80, 0, mb),
-                F("MFFU", "Builder", 100, ok, 6000, 3000, 1750, 60, 3000, 2, 0, 50, 1000, 0, 3100, 80, 0, mb),
-                F("MFFU", "Builder", 150, ok, 9000, 4500, 2500, 90, 3500, 2, 0, 50, 1500, 0, 4600, 80, 0, mb),
+                F("MFFU", "Builder", 25, ok, 1500, 1000, 600, 20, 1000, 2, 0, 50, 250, 0, 1100, 80, 63, mb),
+                F("MFFU", "Builder", 50, ok, 3000, 2000, 1000, 40, 2000, 2, 0, 50, 500, 0, 2100, 80, 92, mb),
+                F("MFFU", "Builder", 100, ok, 6000, 3000, 1750, 60, 3000, 2, 0, 50, 1000, 0, 3100, 80, 169, mb),
+                F("MFFU", "Builder", 150, ok, 9000, 4500, 2500, 90, 3500, 2, 0, 50, 1500, 0, 4600, 80, 239, mb),
                 F("FundedNext", "Flex", 50, ok, 2500, 1500, 0, 30, 1500, 5, 200, 0, 250, 50, 0, 95, 74.99, nf),
                 F("FundedNext", "Flex", 100, ok, 5000, 2500, 0, 50, 2500, 5, 200, 0, 250, 50, 0, 95, 144.99, nf),
                 F("FundedNext", "Flex", 150, ok, 8000, 4000, 0, 80, 4000, 5, 250, 0, 250, 50, 0, 95, 259.99, nf),
@@ -630,16 +713,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 F("FTMO", "Pro", 100, ok, 6000, 4500, 1500, 100, 6000, 5, 300, 0, 20, 0, 0, 90, 199, fp),
                 F("FTMO", "Pro", 150, ok, 9000, 6000, 2000, 150, 8000, 5, 500, 0, 20, 0, 0, 90, 269, fp),
                 F("FTMO", "Growth", 50, ok, 3000, 2000, 0, 50, 2500, 4, 150, 0, 20, 50, 0, 90, 119, fg),
-                F("FTMO", "Growth", 100, ok, 6000, 3000, 0, 100, 3000, 4, 250, 0, 20, 50, 0, 90, 169, fg),
-                F("FTMO", "Growth", 150, ok, 9000, 4500, 0, 150, 4000, 4, 300, 0, 20, 50, 0, 90, 229, fg),
+                F("FTMO", "Growth", 100, ok, 6000, 3000, 0, 100, 3000, 4, 300, 0, 20, 50, 0, 90, 169, fg),
+                F("FTMO", "Growth", 150, ok, 9000, 4500, 0, 150, 4000, 4, 450, 0, 20, 50, 0, 90, 229, fg),
                 F("Apex", "EOD", 25, man, 1500, 1000, 500, 40, 1000, 5, 100, 50, 500, 0, 1100, 100, 109, ax),
                 F("Apex", "EOD", 50, man, 3000, 2000, 1000, 60, 1500, 5, 250, 50, 500, 0, 2100, 100, 119, ax),
                 F("Apex", "EOD", 100, man, 6000, 3000, 1500, 80, 2000, 5, 300, 50, 500, 0, 3100, 100, 149, ax),
                 F("Apex", "EOD", 150, man, 9000, 4000, 2000, 120, 2500, 5, 350, 50, 500, 0, 4100, 100, 279, ax),
-                F("Apex", "Intraday", 25, man, 1500, 1000, 0, 40, 1000, 5, 100, 50, 500, 0, 1100, 100, 69, ax),
-                F("Apex", "Intraday", 50, man, 3000, 2000, 0, 60, 1500, 5, 200, 50, 500, 0, 2100, 100, 89, ax),
-                F("Apex", "Intraday", 100, man, 6000, 3000, 0, 80, 2000, 5, 250, 50, 500, 0, 3100, 100, 129, ax),
-                F("Apex", "Intraday", 150, man, 9000, 4000, 0, 120, 2500, 5, 300, 50, 500, 0, 4100, 100, 189, ax),
+                F("Apex", "Intraday", 25, man, 1500, 1000, 0, 40, 1000, 5, 100, 50, 500, 0, 1100, 100, 69, ai),
+                F("Apex", "Intraday", 50, man, 3000, 2000, 0, 60, 1500, 5, 200, 50, 500, 0, 2100, 100, 89, ai),
+                F("Apex", "Intraday", 100, man, 6000, 3000, 0, 80, 2000, 5, 250, 50, 500, 0, 3100, 100, 129, ai),
+                F("Apex", "Intraday", 150, man, 9000, 4000, 0, 120, 2500, 5, 300, 50, 500, 0, 4100, 100, 189, ai),
                 F("TPT", "Intraday", 25, man, 1500, 1000, 0, 30, 0, 0, 0, 0, 500, 0, 1000, 80, 110, tt),
                 F("TPT", "Intraday", 50, man, 3000, 2000, 0, 60, 0, 0, 0, 0, 500, 0, 2000, 80, 150, tt),
                 F("TPT", "Intraday", 150, man, 9000, 4500, 0, 120, 0, 0, 0, 0, 500, 0, 4500, 80, 360, tt),
@@ -649,15 +732,17 @@ namespace NinjaTrader.NinjaScript.AddOns
                 F("TPT", "EOD", 25, man, 1500, 1000, 500, 30, 0, 0, 0, 0, 500, 0, 1000, 80, 160, tt),
                 F("TPT", "EOD", 50, man, 3000, 2000, 1000, 60, 0, 0, 0, 0, 500, 0, 2000, 80, 209, tt),
                 F("TPT", "EOD", 150, man, 9000, 4500, 2500, 120, 0, 0, 0, 0, 500, 0, 4500, 80, 499, tt),
-                F("TradeDay", "Fast Pass", 50, man, 3000, 2000, 0, 50, 1500, 5, 150, 45, 250, 50, 0, 80, 85, td + "Fast Pass; eval 45% consistency, 3 days"),
-                F("TradeDay", "Fast Pass", 100, man, 6000, 3000, 0, 50, 1875, 5, 200, 45, 250, 50, 0, 80, 149, td + "Fast Pass; eval 45% consistency, 3 days"),
-                F("TradeDay", "Fast Pass", 150, man, 9000, 4500, 0, 50, 2250, 5, 250, 45, 250, 50, 0, 80, 225, td + "Fast Pass; eval 45% consistency, 3 days"),
-                F("TradeDay", "Quick Pay", 50, man, 3000, 2000, 0, 50, 0, 0, 0, 0, 250, 0, 0, 50, 59, td + "Quick Pay Intraday; eval 30% consistency, 5 days; funded no consistency, no cap; split 50% below $4,000 profit, 80% above"),
-                F("TradeDay", "Quick Pay", 100, man, 6000, 3000, 0, 50, 0, 0, 0, 0, 250, 0, 0, 50, 108, td + "Quick Pay Intraday; eval 30% consistency, 5 days; funded no consistency, no cap; split 50% below $4,000 profit, 80% above"),
-                F("TradeDay", "Quick Pay", 150, man, 9000, 4500, 0, 50, 0, 0, 0, 0, 250, 0, 0, 50, 162, td + "Quick Pay Intraday; eval 30% consistency, 5 days; funded no consistency, no cap; split 50% below $4,000 profit, 80% above"),
-                F("BluSky", "Orbit", 50, ok, 3000, 2000, 0, 50, 2000, 0, 0, 40, 500, 0, 0, 90, 199, bo),
-                F("BluSky", "Orbit", 100, ok, 6000, 3000, 0, 100, 2500, 0, 0, 40, 500, 0, 0, 90, 299, bo),
-                F("BluSky", "Orbit", 150, ok, 9000, 4500, 0, 150, 3000, 0, 0, 40, 500, 0, 0, 90, 419, bo),
+                F("TradeDay", "Fast Pass", 25, man, 1500, 1000, 0, 20, 750, 5, 100, 45, 250, 50, 0, 80, 69, tdf),
+                F("TradeDay", "Fast Pass", 50, man, 3000, 2000, 0, 50, 1500, 5, 150, 45, 250, 50, 0, 80, 99, tdf),
+                F("TradeDay", "Fast Pass", 100, man, 6000, 3000, 0, 50, 1875, 5, 200, 45, 250, 50, 0, 80, 199, tdf),
+                F("TradeDay", "Fast Pass", 150, man, 9000, 4500, 0, 50, 2250, 5, 250, 45, 250, 50, 0, 80, 290, tdf),
+                F("TradeDay", "Quick Pay", 25, man, 1500, 1000, 0, 20, 0, 0, 0, 0, 250, 0, 0, 50, 39, tdq),
+                F("TradeDay", "Quick Pay", 50, man, 3000, 2000, 0, 50, 0, 0, 0, 0, 250, 0, 0, 50, 49, tdq),
+                F("TradeDay", "Quick Pay", 100, man, 6000, 3000, 0, 50, 0, 0, 0, 0, 250, 0, 0, 50, 99, tdq),
+                F("TradeDay", "Quick Pay", 150, man, 9000, 4500, 0, 50, 0, 0, 0, 0, 250, 0, 0, 50, 159, tdq),
+                F("BluSky", "Orbit", 50, ok, 3000, 2000, 0, 50, 2000, 0, 0, 40, 250, 0, 2000, 90, 199, bo),
+                F("BluSky", "Orbit", 100, ok, 6000, 3000, 0, 100, 2500, 0, 0, 40, 250, 0, 3000, 90, 299, bo),
+                F("BluSky", "Orbit", 150, ok, 9000, 4500, 0, 150, 3000, 0, 0, 40, 250, 0, 4500, 90, 419, bo),
                 F("Bulenox", "Momentum", 25, ok, 1500, 1000, 600, 20, 1000, 5, 100, 35, 500, 0, 1000, 90, 94, bx),
                 F("Bulenox", "Momentum", 100, ok, 6000, 3000, 2500, 80, 2000, 5, 200, 35, 1000, 0, 3500, 90, 248, bx)
             };
@@ -691,10 +776,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         static void SetEngineRules(PXFirm x)
         {
             string co = x.Company, k = (co + " " + x.Plan).Trim();
-            x.LockAbove = co == "FTMO" || co == "TPT" || co == "TradeDay" ? 0 : 100;
-            // where the eval floor stops is unpublished or later than funded: the target is the careful assumption (a higher floor)
-            if (co == "Apex" || co == "TPT" || co == "TradeDay" || co == "BluSky") x.EvalLockAbove = x.ProfitTarget;
-            x.PayoutLocksFloor = k == "Lucid Flex" || k == "FundedNext Flex" || k == "MFFU Pro" || k == "MFFU Builder" || k == "TradeDay Fast Pass";
+            x.LockAbove = co == "FTMO" || co == "TPT" || co == "TradeDay" || co == "BluSky" ? 0 : 100;
+            // Apex (Rithmic) stops the eval floor at the target; BluSky does not say, so the target is the careful assumption (a higher floor)
+            if (co == "Apex" || co == "BluSky") x.EvalLockAbove = x.ProfitTarget;
+            x.PayoutLocksFloor = k == "Lucid Flex" || k == "FundedNext Flex" || k == "MFFU Pro" || k == "MFFU Builder" || k == "TradeDay Fast Pass" || co == "Tradeify";
             if (k == "Apex Intraday" || k == "TPT Intraday" || k == "TradeDay Quick Pay") x.DrawdownType = "Trailing";
             x.FundedDrawdownType = k == "MFFU Rapid" || k == "TPT Classic" ? "Trailing" : "";
             string sc = "";
@@ -706,13 +791,26 @@ namespace NinjaTrader.NinjaScript.AddOns
                 case "Lucid Flex 150": sc = "40;1000:50;2000:60;3000:80;4500:100"; break;
                 case "Tradeify Select Flex 25": sc = "10;1500:20"; break;
                 case "Tradeify Select Flex 50": sc = "20;1500:30;2000:40"; break;
+                case "Tradeify Select Flex 100": sc = "30;1500:40;2000:50;3000:80"; break;
+                case "Tradeify Select Flex 150": sc = "30;1500:40;2000:50;3000:80;4500:120"; break;
+                // funded MFFU Pro counts a micro like a mini: 3 micros on a 50K, not 30
+                case "MFFU Pro 50": sc = "3"; break;
+                case "MFFU Pro 100": sc = "6"; break;
+                case "MFFU Pro 150": sc = "9"; break;
+                case "FTMO Pro 50": case "FTMO Growth 50": sc = "20;1000:30;2000:50"; break;
+                case "FTMO Pro 100": case "FTMO Growth 100": sc = "40;1000:50;2000:80;3000:100"; break;
+                case "FTMO Pro 150": case "FTMO Growth 150": sc = "60;1000:80;2000:100;3000:120;4500:150"; break;
                 case "Apex EOD 25": case "Apex Intraday 25": sc = "10;1000:20"; break;
                 case "Apex EOD 50": case "Apex Intraday 50": sc = "20;1500:30;3000:40"; break;
                 case "Apex EOD 100": case "Apex Intraday 100": sc = "30;2000:40;3000:50;5000:60"; break;
                 case "Apex EOD 150": case "Apex Intraday 150": sc = "40;2000:50;3000:70;5000:100"; break;
-                case "TradeDay Fast Pass 50": case "BluSky Orbit 50": sc = "20"; break;
-                case "TradeDay Fast Pass 100": case "BluSky Orbit 100": sc = "30"; break;
-                case "TradeDay Fast Pass 150": sc = "40"; break;
+                // Fast Pass: 1 / 2 / 3 / 4 minis to start, one more for every $2,000 of profit, 50 micros at most
+                case "TradeDay Fast Pass 25": sc = "10;2000:20"; break;
+                case "TradeDay Fast Pass 50": sc = "20;2000:30;4000:40;6000:50"; break;
+                case "TradeDay Fast Pass 100": sc = "30;2000:40;4000:50"; break;
+                case "TradeDay Fast Pass 150": sc = "40;2000:50"; break;
+                case "BluSky Orbit 50": sc = "20"; break;
+                case "BluSky Orbit 100": sc = "30"; break;
                 case "BluSky Orbit 150": sc = "50"; break;
             }
             x.FundedScaling = sc;
@@ -740,7 +838,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 case "Bulenox Momentum 100": x.PayoutCaps = "2000;2500;3000;4000"; break;
             }
             if (k.StartsWith("FundedNext Rapid")) x.MinCycleProfit = 500;
-            x.MaxPayouts = x.Company == "Apex" ? 6 : x.Company == "FundedNext" || k == "MFFU Builder" ? 5 : 0;
+            x.MaxPayouts = x.Company == "Apex" ? 6 : x.Company == "FundedNext" || k == "MFFU Builder" || k == "Lucid Flex" || k == "Tradeify Growth Gauntlet" || k == "TradeDay Fast Pass" ? 5 : 0;
             if (x.Company == "TPT") x.ActivationFee = 130;
         }
 
@@ -826,7 +924,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "RaiseToWinDayMin", new[] { "4 Safety", "Funded: size up so a win counts as a winning day, if it fits under the caps." } },
             { "MaxTotalContracts", new[] { "4 Safety", "Cap on open contracts across all accounts (0 = off)." } },
             { "HedgeGuard", new[] { "4 Safety", "Firm = skip an entry that is opposite to a position or working entry in the same product group on another account at the same company. All = at any firm. Off = no check." } },
-            { "HedgeCrossFirm", new[] { "4 Safety", "With HedgeGuard=Firm: companies whose rules also ban hedging against your accounts at other firms, ; separated (Lucid does)." } },
+            { "HedgeCrossFirm", new[] { "4 Safety", "With HedgeGuard=Firm: companies whose rules also ban hedging against your accounts at other firms, ; separated (Lucid and FTMO do)." } },
             { "DailyLossGuardPct", new[] { "4 Safety", "Stop an account for the day at this share of the firm's daily loss limit." } },
             { "MarketClosures", new[] { "5 Monitoring", "Holiday closures / early closes, New York time, format yyyy-MM-dd HH:mm>yyyy-MM-dd HH:mm; separated by ;. Trades are closed 5 min before an early close; the status light knows the market is shut." } },
             { "HeartbeatMinutes", new[] { "4 Safety", "Status turns red if no new bar arrives for this long while the market is open." } },
@@ -2673,7 +2771,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             string scope = PXStore.S("HedgeGuard", "Firm").Trim();
             if (scope.Equals("Off", StringComparison.OrdinalIgnoreCase)) return null;
-            string cross = PXStore.S("HedgeCrossFirm", "Lucid");
+            string cross = PXStore.S("HedgeCrossFirm", "Lucid;FTMO");
             string co = PXHedge.CompanyOf(f, a.Firm);
             string grp = PXHedge.Group(inst.MasterInstrument.Name);
             PXHedge.Exposure e = PXHedge.Conflict(co, grp, sig, HedgeExposures(), scope, cross);
@@ -3540,9 +3638,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else if (Running && offline.Count == enabled) add(2, "None of the " + enabled + " enabled accounts is connected.");
                 else if (Running && offline.Count > 0) add(1, offline.Count + " of " + enabled + " accounts not connected: " + string.Join(", ", offline.Take(6).ToArray()) + (offline.Count > 6 ? "..." : ""));
                 else add(0, "Accounts: " + enabled + " enabled, " + connected + " connected, " + halted + " halted, " + inTrade + " in a trade");
-                // firm account caps (firm sites, 2026-12-23): { company, max evals (0 = none), max funded, max evals+funded together }
-                string[][] caps = { new[] { "Lucid", "0", "5", "10" }, new[] { "Tradeify", "0", "5", "0" }, new[] { "MFFU", "10", "5", "0" },
-                                    new[] { "FundedNext", "0", "5", "0" }, new[] { "FTMO", "0", "3", "0" }, new[] { "Apex", "0", "20", "0" },
+                // account caps (firm sites, 2026-12-25; Bulenox third-party): { company or "company plan", max evals (0 = none), max funded, max evals+funded together }
+                string[][] caps = { new[] { "Lucid", "0", "5", "10" }, new[] { "Tradeify", "0", "5", "0" }, new[] { "Tradeify Growth Gauntlet", "0", "5", "0" },
+                                    new[] { "MFFU", "10", "5", "0" }, new[] { "MFFU Rapid", "0", "3", "0" }, new[] { "MFFU Rapid EOD", "0", "3", "0" }, new[] { "MFFU Builder", "0", "2", "0" },
+                                    new[] { "FundedNext", "0", "5", "0" }, new[] { "FTMO", "0", "3", "0" }, new[] { "Apex", "0", "20", "0" }, new[] { "TradeDay", "10", "5", "0" },
                                     new[] { "TPT", "0", "5", "0" }, new[] { "BluSky", "0", "3", "0" }, new[] { "Bulenox", "0", "5", "0" } };
                 foreach (string[] c in caps)
                 {
@@ -3550,7 +3649,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     foreach (PXAccount a in rows)
                     {
                         PXFirm fr = PXStore.FindFirm(a.Firm);
-                        if (fr == null || fr.Company != c[0]) continue;
+                        if (fr == null) continue;
+                        string plan = fr.Company + " " + fr.Plan;
+                        if (plan != c[0] && (fr.Company != c[0] || plan == "Tradeify Growth Gauntlet")) continue;   // Gauntlets have their own limit
                         if ("Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase)) fu++; else ev++;
                     }
                     int me = int.Parse(c[1]), mf = int.Parse(c[2]), mt = int.Parse(c[3]);

@@ -6,6 +6,7 @@ Times are New York time.
 ## Install
 - [ ] Compiles without errors, U7 opens. Tabs: Dashboard, To-Do, Goals, Accounts, Firms, Risk & RR, Ledger, Settings.
 - [ ] `U7-before-v15` exists next to the U7 folder. Your accounts still show their firms.
+- [ ] v18: Firms > Show all firms: notes start with 2026-12-25, MFFU Pro 50K has "Funded size scaling" 3, and any row you edited kept your value.
 - [ ] Firms: Apex, TPT, Tradeify and TradeDay are blue (Manual only). No Topstep, Alpha or E8.
 - [ ] Settings: Strategy = Manual, FlattenTime = 155500.
 
