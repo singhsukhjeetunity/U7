@@ -1,4 +1,4 @@
-# U7 (v18)
+# U7 (v19)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -107,6 +107,8 @@ reopen the window to see its settings and sessions.
 ## Safety and restarts
 - After a restart, trades taken today, the day's start balance and the drawdown peak come back from disk. An open position
   is adopted, never added to, and does not count as one of your clicked trades in the edge check.
+- An account that NinjaTrader loads after U7 has started connects by itself about 10 seconds after it shows up, with its
+  open trade. If it stays missing, its name on the Accounts tab doesn't match NinjaTrader exactly.
 - A position without a stop gets one within seconds, also if you opened it outside U7.
 - Exit orders do not expire at the session end. KILL closes and halts everything.
 - Contract roll: the banner warns 5 days before. Change Instrument, Save & apply, Stop, Start.
