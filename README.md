@@ -1,4 +1,4 @@
-# U7 (v19)
+# U7 (v20)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -24,7 +24,8 @@ Only one copy of U7 can be in that folder.
   daily close time, or when it would hedge. The panel says why.
 - **Hedging:** if another account at the same company is long, SELL is off for this one (at Lucid: any of your accounts
   at any firm). Skip to an account at another firm if you want the other side.
-- An account leaves the line after "Max trades / day" (Accounts tab, 0 = no limit).
+- An account leaves the line after "Max trades / day" (Accounts tab, 0 = no limit). The table then says
+  "done for today".
 - To try it out, use sim accounts: they work like real ones.
 - **Open trades** appear under the buttons with their live profit (before commission). **Close** ends that one trade at the
   market price, without asking again.

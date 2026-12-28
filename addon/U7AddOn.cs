@@ -24,6 +24,7 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v20 (screen): a trade taken back after a restart shows its real stop, target and risk; an account that used up its trades says "done for today".
 // v19 (late accounts): an account NinjaTrader had not loaded yet at Start is connected by itself as soon as it shows up, with its open trade.
 // v18 (firm rules): every firm row rechecked on the firms' own sites on 2026-12-25; saved rows get the new values except where you edited them.
 // v17 (screen): list of open trades with live profit and a Close button, the account that is next stands out in the table,
@@ -2351,14 +2352,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     bool filled = r.ExitsPlaced && r.EntryPrice > 0;
                     double stop = 0, target = 0;     // from the orders that are really working
                     Account ac;
-                    if (accts.TryGetValue(r.Account, out ac))
-                        lock (ac.Orders)
-                            foreach (Order o in ac.Orders)
-                            {
-                                if (!Ours(o.Instrument) || o.OrderState == OrderState.Filled || o.OrderState == OrderState.Cancelled || o.OrderState == OrderState.Rejected || o.OrderState == OrderState.Unknown) continue;
-                                if (o.OrderType == OrderType.StopMarket || o.OrderType == OrderType.StopLimit) stop = o.StopPrice;
-                                else if (o.OrderType == OrderType.Limit) target = o.LimitPrice;
-                            }
+                    if (accts.TryGetValue(r.Account, out ac)) WorkingExits(ac, out stop, out target);
                     list.Add(new PXOpen
                     {
                         Account = r.Account, Firm = a == null ? "" : a.Firm, Side = r.Dir > 0 ? "LONG" : "SHORT", Qty = r.Qty, Filled = filled, HasPnl = filled && fresh,
@@ -2368,6 +2362,31 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
             }
             return list;
+        }
+
+        // Prices of the stop and target that are working now (0 = none).
+        void WorkingExits(Account ac, out double stop, out double target)
+        {
+            stop = 0; target = 0;
+            lock (ac.Orders)
+                foreach (Order o in ac.Orders)
+                {
+                    if (!Ours(o.Instrument) || o.OrderState == OrderState.Filled || o.OrderState == OrderState.Cancelled || o.OrderState == OrderState.Rejected || o.OrderState == OrderState.Unknown) continue;
+                    if (o.OrderType == OrderType.StopMarket || o.OrderType == OrderType.StopLimit) stop = o.StopPrice;
+                    else if (o.OrderType == OrderType.Limit) target = o.LimitPrice;
+                }
+        }
+
+        // v20: a trade U7 took back has no plan of its own: read its stop, target and risk from its working orders, once each.
+        void ReadAdopted(PXRuntime r, Account ac)
+        {
+            if (!r.InTrade || r.StratName != "adopted" || r.EntryPrice <= 0 || (r.PlannedRisk > 0 && r.TgtPts > 0)) return;
+            double stop, target;
+            WorkingExits(ac, out stop, out target);
+            double sp = stop > 0 ? (r.EntryPrice - stop) * r.Dir : 0, tp = target > 0 ? (target - r.EntryPrice) * r.Dir : 0;
+            if (r.PlannedRisk <= 0 && sp > 0) { r.StopPts = Math.Round(sp, 2); r.PlannedRisk = r.Qty * r.StopPts * inst.MasterInstrument.PointValue; }
+            if (r.TgtPts <= 0 && tp > 0) r.TgtPts = tp;
+            if (r.StopPts > 0 && r.TgtPts > 0) r.Rr = Math.Round(r.TgtPts / r.StopPts, 2);
         }
 
         // The Close button of one trade: closes the position and cancels its stop and target.
@@ -3083,7 +3102,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     foreach (PXRuntime r in rt.Values)
                     {
                         Account ac;
-                        if (r.InTrade && accts.TryGetValue(r.Account, out ac) && !IsFlat(ac)) r.FlatChecks = 0;
+                        if (r.InTrade && accts.TryGetValue(r.Account, out ac) && !IsFlat(ac)) { r.FlatChecks = 0; ReadAdopted(r, ac); }
                         // v13.5: only after two checks in a row (3 s apart) see it flat and no U7 stop/target is still working
                         // (or 5 checks if one still is), so a missed or late position update cannot end a live trade
                         if (r.InTrade && r.ExitsPlaced && (DateTime.Now - r.EntryTime).TotalSeconds > 10 && accts.TryGetValue(r.Account, out ac) && IsFlat(ac))
@@ -3370,7 +3389,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // with no new bracket, so it shows IN TRADE and is closed at FlattenTime like any other trade
                     if (!r.InTrade)
                     {
-                        r.InTrade = true; r.ExitsPlaced = true; r.FlatChecks = 0;
+                        r.InTrade = true; r.ExitsPlaced = true; r.FlatChecks = 0; r.StopPts = 0; r.TgtPts = 0; r.Rr = 0; r.PlannedRisk = 0;
                         r.Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = p.Quantity; r.EntryPrice = p.AveragePrice;
                         r.EntryTime = DateTime.Now; r.ExitsSentAt = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted";
                         r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
@@ -3402,7 +3421,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 bool was = r.InTrade;
                 r.InTrade = true; r.Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = p.Quantity;
-                if (!was) { r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted"; r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); }
+                if (!was) { r.PlannedRisk = 0; r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted"; r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); }
                 if (r.StopPts <= 0 || !was) { r.StopPts = stop; r.TgtPts = stop * rr; r.Rr = rr; }
                 r.ExitsPlaced = false;
                 PXStore.Log(r.Account, "BRACKET GUARD orders seen: " + OrdersText(ac));
@@ -3776,7 +3795,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     PXAccount a = AccountRow(r.Account);
                     if (a == null) continue;
                     string st = r.Halted ? "HALTED: " + r.HaltReason : r.Offline ? "offline" : r.HaltedToday ? "paused today" : r.EvalInfo.Length > 0 && r.EvalInfo != "passed" ? r.EvalInfo
-                        : Paused ? "paused: " + PauseReason : r.InTrade ? "IN TRADE" : "ready";
+                        : Paused ? "paused: " + PauseReason : r.InTrade ? "IN TRADE" : a.MaxTradesPerDay > 0 && r.TradesToday >= a.MaxTradesPerDay ? "done for today" : "ready";
                     list.Add(new PXDash
                     {
                         Account = r.Account, Firm = a.Firm, State = a.State, SizeK = a.SizeK,
@@ -3787,7 +3806,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                         Progress = ProgressText(a, r),
                         ProgressPct = ProgressPct(a, r),
                         DayPnlColor = r.Equity - r.DayStart > 0.5 ? "#1B7F2A" : r.Equity - r.DayStart < -0.5 ? "#B3261E" : "#444444",
-                        NextTrade = r.InTrade ? "in trade: " + r.Qty + " @ stop " + r.StopPts + " / tgt " + Math.Round(r.TgtPts, 2) + ", risk $" + Math.Round(r.PlannedRisk) : r.NextPlan
+                        NextTrade = r.InTrade ? r.PlannedRisk <= 0 ? "in trade: " + r.Qty + ", stop and target: see Open trades" : "in trade: " + r.Qty + " @ stop " + r.StopPts + " / tgt " + Math.Round(r.TgtPts, 2) + ", risk $" + Math.Round(r.PlannedRisk) : r.NextPlan
                     });
                 }
             }
@@ -4160,7 +4179,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             dock.Children.Add(exp);
 
             var legend = new WrapPanel { Margin = new Thickness(6, 0, 6, 2) };
-            foreach (var kv in new[] { Tuple.Create("ready", RowGreen), Tuple.Create("in a trade", RowBlue), Tuple.Create("paused", RowYellow), Tuple.Create("offline", RowOrange), Tuple.Create("halted - see To-Do", RowRed), Tuple.Create("disabled", RowGrey) })
+            foreach (var kv in new[] { Tuple.Create("ready", RowGreen), Tuple.Create("in a trade", RowBlue), Tuple.Create("paused", RowYellow), Tuple.Create("offline", RowOrange), Tuple.Create("halted - see To-Do", RowRed), Tuple.Create("done for today / disabled", RowGrey) })
                 legend.Children.Add(new Border { Background = kv.Item2, Margin = new Thickness(3), Padding = new Thickness(8, 2, 8, 2), CornerRadius = new CornerRadius(3), Child = new TextBlock { Text = kv.Item1, Foreground = Ink } });
             legend.Children.Insert(0, new Border { Background = RowGreen, BorderBrush = Blue, BorderThickness = new Thickness(2), Margin = new Thickness(3), Padding = new Thickness(6, 0, 6, 0), CornerRadius = new CornerRadius(3),
                 Child = new TextBlock { Text = "\u25B6 next in line", Foreground = Ink, FontWeight = FontWeights.Bold } });
@@ -4187,7 +4206,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXDash d = e.Row.DataContext as PXDash;
                 if (d == null) return;
                 string st = d.Status ?? "";
-                e.Row.Background = st.StartsWith("HALTED: disabled") ? RowGrey : st.StartsWith("HALTED") ? RowRed : st == "offline" ? RowOrange
+                e.Row.Background = st.StartsWith("HALTED: disabled") || st == "done for today" ? RowGrey : st.StartsWith("HALTED") ? RowRed : st == "offline" ? RowOrange
                     : st == "IN TRADE" ? RowBlue : st.StartsWith("paused") ? RowYellow : RowGreen;
                 e.Row.Foreground = Ink;
                 e.Row.BorderBrush = d.IsNext ? Blue : null; e.Row.BorderThickness = new Thickness(d.IsNext ? 3 : 0); e.Row.FontWeight = d.IsNext ? FontWeights.Bold : FontWeights.Normal;
