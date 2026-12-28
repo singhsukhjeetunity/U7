@@ -24,6 +24,7 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v19 (late accounts): an account NinjaTrader had not loaded yet at Start is connected by itself as soon as it shows up, with its open trade.
 // v18 (firm rules): every firm row rechecked on the firms' own sites on 2026-12-25; saved rows get the new values except where you edited them.
 // v17 (screen): list of open trades with live profit and a Close button, the account that is next stands out in the table,
 // "Eval passed" and "Payout taken" fill in the rows and the ledger, signal bar and small view on the Dashboard.
@@ -2049,6 +2050,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public DateTime LastGuard = DateTime.MinValue;
         public DateTime ExitsSentAt = DateTime.MinValue;
         public int GuardTries;
+        public DateTime FoundAt = DateTime.MinValue;   // v19: when a missing account was first seen connected
         public bool PhaseReset;         // passed or paid: Reload starts the day and the daily history over
     }
 
@@ -2064,7 +2066,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         bool seeded;
         Dictionary<string, PXRuntime> rt = new Dictionary<string, PXRuntime>();
         Dictionary<string, Account> accts = new Dictionary<string, Account>();
-        HashSet<string> hooked = new HashSet<string>();
         static TimeZoneInfo etZone;
 
         // per-session market state (fair price + opening candle), reset at 18:00 ET trading-day rollover
@@ -2159,23 +2160,62 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Creates the runtime for one Accounts-tab row and connects it to its NinjaTrader account.
         PXRuntime AddRuntime(PXAccount a)
         {
-            var r = new PXRuntime { Account = a.Account, Halted = !a.Enabled, Sig = AccountSig(a) };
-            r.HaltReason = a.Enabled ? "" : "disabled";
-            PXFirm fr = PXStore.FindFirm(a.Firm);
-            if (a.Enabled && fr == null) { r.Halted = true; r.HaltReason = "no firm picked"; }
-            if (a.Enabled && fr != null && fr.IsBanned)
+            var r = new PXRuntime { Account = a.Account, HaltReason = RowHalt(a), Sig = AccountSig(a) };
+            r.Halted = r.HaltReason != "";
+            if (r.HaltReason == BannedText)
             {
-                r.Halted = true; r.HaltReason = "firm is marked Banned";
                 PXStore.AddAction(2, "CHECK ACCOUNT", a.Account, a.Firm, "Not traded: " + a.Firm + " is marked Banned on the Firms tab. Untick Enabled, or pick another Firm in the Accounts tab.");
             }
             rt[a.Account] = r;
             Account ac = FindAccount(a.Account);
-            if (ac == null) { r.Halted = true; r.HaltReason = "account not found in NinjaTrader"; return r; }
+            if (ac == null) { r.Halted = true; r.HaltReason = MissingText; return r; }   // ConnectMissing keeps looking
+            Connect(r, a, ac);
+            return r;
+        }
+
+        const string MissingText = "not in NinjaTrader yet, U7 keeps looking", BannedText = "firm is marked Banned";
+        const int SettleSec = 10;
+
+        // Why the row itself keeps the account from trading ("" = nothing does).
+        static string RowHalt(PXAccount a)
+        {
+            if (!a.Enabled) return "disabled";
+            PXFirm f = PXStore.FindFirm(a.Firm);
+            return f == null ? "no firm picked" : f.IsBanned ? BannedText : "";
+        }
+
+        void Connect(PXRuntime r, PXAccount a, Account ac)
+        {
             accts[a.Account] = ac;
-            if (hooked.Add(a.Account)) { ac.ExecutionUpdate += OnExec; ac.OrderUpdate += OnOrder; }
+            // off, then on: exactly once per account object, also when NinjaTrader made a new one under the same name
+            ac.ExecutionUpdate -= OnExec; ac.ExecutionUpdate += OnExec;
+            ac.OrderUpdate -= OnOrder; ac.OrderUpdate += OnOrder;
             LoadPeak(r, a);
             LoadDays(r, a);
-            return r;
+        }
+
+        // v19: accounts that were not in NinjaTrader's list at Start. Looks again on every check and connects them like Start does.
+        // It waits SettleSec after the account is connected: NinjaTrader can list an account before its positions and orders,
+        // and U7 must not miss an open trade or put a second stop on it.
+        void ConnectMissing()
+        {
+            foreach (PXRuntime r in rt.Values)
+            {
+                if (accts.ContainsKey(r.Account)) continue;
+                PXAccount a = AccountRow(r.Account);
+                if (a == null) continue;
+                Account ac = FindAccount(r.Account);
+                if (ac == null || ac.ConnectionStatus != ConnectionStatus.Connected) { r.FoundAt = DateTime.MinValue; continue; }
+                if (r.FoundAt == DateTime.MinValue) r.FoundAt = DateTime.Now;
+                if ((DateTime.Now - r.FoundAt).TotalSeconds < SettleSec) continue;
+                Connect(r, a, ac);
+                if (r.PhaseReset) StartOver(r, a);
+                RestoreState(r);
+                bool killed = r.HaltReason == "killed";
+                if (!killed) { r.HaltReason = RowHalt(a); r.Halted = r.HaltReason != ""; }
+                PXStore.Log(r.Account, "CONNECTED: the account showed up in NinjaTrader after Start" + (r.InTrade ? ", with an open trade" : ""));
+                if (killed && !IsFlat(ac)) { PXStore.Log(r.Account, "KILL was pressed before the account showed up: closing its trade"); try { FlatAcct(ac); } catch { } }
+            }
         }
 
         // After a restart: trades already taken today, today's start equity, and any open position are restored,
@@ -2208,8 +2248,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (pos != null) { r.Dir = pos.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = pos.Quantity; r.EntryPrice = pos.AveragePrice; }
                     r.ExitsSentAt = DateTime.Now;   // give its existing stop/target time to show up before the bracket guard looks
                     if (r.TradesToday < 1) r.TradesToday = 1;
-                    PXStore.Log(r.Account, "ADOPTED open position found at start");
-                    PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "An open position was found when the add-on started. It will not add to it. Check in the Orders tab that it has a stop and a target; if not, close it by hand.");
+                    PXStore.Log(r.Account, "ADOPTED open position found when connecting");
+                    PXStore.AddAction(1, "CHECK ACCOUNT", r.Account, "", "An open position was found when U7 connected to this account. It will not add to it. Check in the Orders tab that it has a stop and a target; if not, close it by hand.");
                 }
             }
             catch (Exception ex) { PXStore.Log("engine", "RestoreState " + r.Account + " " + ex.Message); }
@@ -2240,11 +2280,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                         r.EvalInfo = "";
                     }
                     if (!old.Split('|')[1].Equals(a.State) ) { r.Peak = 0; DeletePeak(r); }
-                    if (!a.Enabled) { r.Halted = true; r.HaltReason = "disabled"; continue; }
-                    PXFirm fr = PXStore.FindFirm(a.Firm);
-                    if (fr == null) { r.Halted = true; r.HaltReason = "no firm picked"; continue; }
-                    if (fr.IsBanned) { r.Halted = true; r.HaltReason = "firm is marked Banned"; continue; }
-                    if (!accts.ContainsKey(a.Account)) { Account ac = FindAccount(a.Account); if (ac == null) { r.Halted = true; r.HaltReason = "account not found in NinjaTrader"; continue; } accts[a.Account] = ac; if (hooked.Add(a.Account)) { ac.ExecutionUpdate += OnExec; ac.OrderUpdate += OnOrder; } }
+                    string no = RowHalt(a);
+                    if (no != "") { r.Halted = true; r.HaltReason = no; continue; }
+                    if (!accts.ContainsKey(a.Account)) { r.Halted = true; r.HaltReason = MissingText; continue; }   // ConnectMissing takes it from here
                     if (r.PhaseReset) StartOver(r, a);
                     r.Halted = false; r.HaltReason = ""; r.PayoutAlerted = false; r.PayoutInfo = "";
                     PXStore.Log(a.Account, "row changed by Save & apply: account released (" + sig + ")");
@@ -3037,6 +3075,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     if (!Running) return;
                     if (alert != null && Alert == null) EndAlert("missed", "");
+                    ConnectMissing();
                     CheckAccounts();
                     GuardBrackets();
                     if (planDate != DateTime.Now.Date) { planDate = DateTime.Now.Date; PXPlanner.Build(); RollCheck(true); }
@@ -3636,7 +3675,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 if (enabled == 0) add(2, "No enabled accounts. Accounts tab: Import, pick Firm, tick Enabled, Save & apply.");
                 else if (Running && offline.Count == enabled) add(2, "None of the " + enabled + " enabled accounts is connected.");
-                else if (Running && offline.Count > 0) add(1, offline.Count + " of " + enabled + " accounts not connected: " + string.Join(", ", offline.Take(6).ToArray()) + (offline.Count > 6 ? "..." : ""));
+                else if (Running && offline.Count > 0) add(1, offline.Count + " of " + enabled + " accounts not connected: " + string.Join(", ", offline.Take(6).ToArray()) + (offline.Count > 6 ? "..." : "") +
+                    (offline.Any(x => !accts.ContainsKey(x)) ? ". U7 keeps looking and connects them by itself. If one stays missing, its name on the Accounts tab must match NinjaTrader exactly, capitals too." : ""));
                 else add(0, "Accounts: " + enabled + " enabled, " + connected + " connected, " + halted + " halted, " + inTrade + " in a trade");
                 // account caps (firm sites, 2026-12-25; Bulenox third-party): { company or "company plan", max evals (0 = none), max funded, max evals+funded together }
                 string[][] caps = { new[] { "Lucid", "0", "5", "10" }, new[] { "Tradeify", "0", "5", "0" }, new[] { "Tradeify Growth Gauntlet", "0", "5", "0" },
