@@ -1,4 +1,4 @@
-# U7 (v21)
+# U7 (v22)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -100,7 +100,33 @@ The first start of v21 replaces the old risk table. The old one is kept as `Risk
 - Firms shows only the plans your accounts use (*Show all firms* for the rest). Rare columns on Accounts: *Show more columns*.
 - **Edge check** (Health checks): compares your clicked trades with the expected edge, from 30 trades on. A bad run pauses
   new trades (AutoPause setting).
-- Log every fee and payout in the Ledger, or Goals and the plan are wrong.
+- Confirm what waits on the Ledger tab, or Goals and Results are wrong.
+
+## Ledger: fills itself in, you confirm
+While the U7 window is open (Start is not needed) U7 watches the balances of your real accounts and puts entries under **To confirm**
+on the Ledger tab. Check the amount, press ✓. ✕ throws the suggestion away. Nothing counts before the ✓. Sim accounts are left out.
+
+| What U7 sees | What it suggests |
+|---|---|
+| a new account in NinjaTrader | an eval fee at your price for that plan; the ✓ also adds the account to the Accounts tab, switched off |
+| a new account while a passed eval waits | that it is the funded account; the ✓ does what *Eval passed* does. Not right? Pick *New eval* in the list |
+| the balance of a funded account falls without a trade | a payout with your share; the ✓ does what *Payout taken* does |
+| the day of a monthly cost | that cost (list at the bottom of the Ledger tab) |
+
+- U7 believes a balance only after 60 seconds without a change or an open trade.
+- A payout is a guess from the balance. Trades made while U7 was closed can look the same: the suggestion says so. A payout of less than
+  half the plan's minimum, or more than the account's profit, is not suggested.
+- Entered it by hand or with the buttons already? It is not counted twice.
+- An account that hits its drawdown floor is closed in the books by itself. Correct it on the Results tab if needed.
+- **Your prices per plan:** what you really pay. Typing another amount in a suggestion ticks *my price from now on*.
+- **Save as Excel file:** entries, by month and by account, for a month, a year, any dates or everything. Opens in Google Sheets too.
+
+## Results
+- **Real against the plan:** your pass rate and money back per $1 of fees, next to the simulation of the same plans with your prices and
+  Risk & RR rows. *Careful plan*: entries win 2 trades in 100 less often and 1 payout in 5 is refused. U7 judges from 20 finished evals on.
+- **Bankroll needed for each level:** type your own amounts. The suggested ones stay next to them and come back with one button.
+  Bankroll now = money set aside at the start + payouts - all costs in the ledger.
+- **One line per eval**, with its funded account: cost, payouts, profit.
 
 ## Signals: U7 tells you when to press
 In Manual mode U7 checks a rule on every closed 1-minute bar (setting SignalRule). On a signal:
@@ -131,7 +157,7 @@ reopen the window to see its settings and sessions.
 - Contract roll: the banner warns 5 days before. Change Instrument, Save & apply, Stop, Start.
 
 ## Files (`Documents\NinjaTrader 8\U7\`)
-Accounts, Firms, RiskRules, Goals, Sessions, Settings, Ledger, Todo, Trades and Signals (.csv), `logs\<account>.log`, `state\`.
+Accounts, Firms, RiskRules, Goals, Sessions, Settings, Ledger, LedgerToConfirm, LedgerAccounts, MonthlyCosts, Bankroll, Todo, Trades and Signals (.csv), `logs\<account>.log`, `state\`.
 In Trades.csv your clicks have Strategy = Manual.
 
 ## Known limits

@@ -24,6 +24,8 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v22 (automatic ledger): U7 suggests ledger entries for evals bought, evals passed and funded, payouts and monthly costs; you
+// confirm each one with a tick. Your own prices per plan, export to Excel, tab Results: real results against the plan, bankroll levels.
 // v20 (screen): a trade taken back after a restart shows its real stop, target and risk; an account that used up its trades says "done for today".
 // v19 (late accounts): an account NinjaTrader had not loaded yet at Start is connected by itself as soon as it shows up, with its open trade.
 // v18 (firm rules): every firm row rechecked on the firms' own sites on 2026-12-25; saved rows get the new values except where you edited them.
@@ -81,6 +83,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public bool PayoutLocksFloor { get; set; }   // funded: after the first payout the floor sits at the lock level
         public string FundedDrawdownType { get; set; } // funded drawdown type when it differs from the eval's (blank = same)
         public string FundedScaling { get; set; }    // funded contract limit by end-of-day profit: "10;1000:20" = 10 micros, 20 from $1,000 profit
+        public bool PriceMine { get; set; }          // EvalFee and ActivationFee are what you really pay (Ledger tab, "Your prices")
         public string AllIn { get { return PXRisk.AllInNote(Company); } }   // what the firm says about all-in trading (not saved)
         public bool IsBanned { get { return "Banned".Equals((Automation ?? "").Trim(), StringComparison.OrdinalIgnoreCase); } }
         public bool AutoAllowed { get { return "Allowed".Equals((Automation ?? "").Trim(), StringComparison.OrdinalIgnoreCase); } }
@@ -177,7 +180,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         public int SizeK { get; set; }
         public double Amount { get; set; }           // always a positive number; Type decides money in or out
         public string Note { get; set; }
-        public PXLedger() { Date = DateTime.Now.ToString("yyyy-MM-dd"); Type = "Eval fee"; Note = ""; Account = ""; }
+        public string Source { get; set; }           // blank = typed by you | button | U7 = suggested by U7, confirmed by you
+        public PXLedger() { Source = ""; Date = DateTime.Now.ToString("yyyy-MM-dd"); Type = "Eval fee"; Note = ""; Account = ""; }
         public static readonly string[] Types = { "Eval fee", "Activation fee", "Reset fee", "Data / platform fee", "Payout", "Refund", "Other cost" };
         public bool IsPayout { get { return "Payout".Equals(Type, StringComparison.OrdinalIgnoreCase); } }
         public bool IsRefund { get { return "Refund".Equals(Type, StringComparison.OrdinalIgnoreCase); } }
@@ -453,6 +457,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             new[] { "AutoPause", "true" },
             new[] { "CircuitBreakerLoss", "0" },       // 0 = off; pause if ledger net over the window is below -this
             new[] { "CircuitBreakerDays", "30" },
+            new[] { "LedgerWatch", "true" },           // suggest ledger entries from what your accounts do
+            new[] { "BankrollStart", "5000" },         // money set aside for this at the start (Results tab)
             new[] { "OptEvalDays", "20" },             // optimizer: trading days an eval may take
             new[] { "OptFundedDays", "100" }            // optimizer: trading days a funded account is followed
         };
@@ -634,6 +640,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Settings = PXCsv.Load<PXSetting>("Settings.csv");
                 Ledger = PXCsv.Load<PXLedger>("Ledger.csv");
                 foreach (PXLedger l in Ledger) { if (l.Type == "Fee") l.Type = "Other cost"; if (l.Note == null) l.Note = ""; if (l.Account == null) l.Account = ""; }
+                PXBooks.Load();
                 Trades = PXCsv.Load<PXTrade>("Trades.csv");
                 Todos = PXCsv.Load<PXTodo>("Todo.csv");
                 if (Sessions.Count == 0) Sessions = DefaultSessions();
@@ -946,6 +953,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXCsv.Save("Sessions.csv", Sessions);
                 PXCsv.Save("Settings.csv", Settings);
                 PXCsv.Save("Ledger.csv", Ledger);
+                PXBooks.SaveUser();
                 PXCsv.Save("Todo.csv", Todos);
             }
         }
@@ -985,6 +993,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "AutoPause", new[] { "5 Monitoring", "true = the edge-decay alarm pauses new entries." } },
             { "CircuitBreakerLoss", new[] { "5 Monitoring", "Pause if ledger net over CircuitBreakerDays is below minus this (0 = off)." } },
             { "CircuitBreakerDays", new[] { "5 Monitoring", "Days the circuit breaker looks back." } },
+            { "LedgerWatch", new[] { "5 Monitoring", "true = U7 suggests ledger entries when an account appears, passes or pays out, and for monthly costs. Nothing counts until you confirm it on the Ledger tab. Sim accounts are left out." } },
+            { "BankrollStart", new[] { "5 Monitoring", "Money you set aside for this at the start. Also on the Results tab: bankroll now = this + payouts - all costs in the ledger." } },
             { "OptEvalDays", new[] { "3 Risk stages", "Optimizer: trading days one eval may take before it counts as failed." } },
             { "OptFundedDays", new[] { "3 Risk stages", "Optimizer: trading days a funded account is followed." } }
         };
@@ -1008,7 +1018,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Directory.CreateDirectory(dir);
                 if (!everything)
                 {
-                    foreach (string f in new[] { "Accounts.csv", "Firms.csv", "RiskRules.csv", "Goals.csv", "Sessions.csv", "Settings.csv" })
+                    foreach (string f in new[] { "Accounts.csv", "Firms.csv", "RiskRules.csv", "Goals.csv", "Sessions.csv", "Settings.csv", "MonthlyCosts.csv", "Bankroll.csv" })
                     {
                         string src = Path.Combine(backup, f);
                         if (File.Exists(src)) File.Copy(src, Path.Combine(dir, f));
@@ -1140,7 +1150,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 a.Enabled = false;
             }
             to.State = "Funded"; to.StartBalance = start; to.CycleStart = Today; to.PayoutsTaken = 0; to.ProfitTarget = 0; to.PayoutThreshold = 0; to.ForceStage = ""; to.Enabled = true;
-            if (fee > 0) ledger.Insert(0, new PXLedger { Date = Today, Type = "Activation fee", Firm = a.Firm, Account = name, SizeK = a.SizeK, Amount = Math.Round(fee, 2) });
+            if (fee > 0) ledger.Insert(0, new PXLedger { Date = Today, Type = "Activation fee", Firm = a.Firm, Account = name, SizeK = a.SizeK, Amount = Math.Round(fee, 2), Source = "button" });
+            PXBooks.OnPassed(a.Account, name, to, start);
             return "";
         }
 
@@ -1152,7 +1163,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (balance <= 0) return "Enter the balance after the payout.";
             a.PayoutsTaken++; a.StartBalance = balance; a.CycleStart = Today;
             a.Enabled = f == null || f.MaxPayouts <= 0 || a.PayoutsTaken < f.MaxPayouts;   // the last payout closes the account
-            ledger.Insert(0, new PXLedger { Date = Today, Type = "Payout", Firm = a.Firm, Account = a.Account, SizeK = a.SizeK, Amount = Math.Round(received, 2), Note = "payout " + a.PayoutsTaken });
+            ledger.Insert(0, new PXLedger { Date = Today, Type = "Payout", Firm = a.Firm, Account = a.Account, SizeK = a.SizeK, Amount = Math.Round(received, 2), Note = "payout " + a.PayoutsTaken, Source = "button" });
+            PXBooks.OnPaid(a, balance);
             return "";
         }
 
@@ -1238,6 +1250,818 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             foreach (PXFirmStat s in res.Values) s.Net = s.Payouts - s.Fees;
             return res.Values.OrderBy(s => s.Firm).ToList();
+        }
+    }
+    #endregion
+
+    #region Automatic ledger
+    // Watches the balances NinjaTrader shows for your real accounts (never sim) and suggests ledger entries: eval bought, eval passed
+    // and funded, payout, monthly costs. A suggestion waits in the "To confirm" list and counts nowhere until you press the tick.
+    public class PXSuggest
+    {
+        public string Id { get; set; }
+        public string Date { get; set; }
+        public string Kind { get; set; }             // Eval | Funded | Payout | Monthly
+        public string Type { get; set; }             // ledger type of the entry
+        public string Firm { get; set; }
+        public string Account { get; set; }
+        public string FromEval { get; set; }         // Funded: the eval that passed
+        public int SizeK { get; set; }
+        public double Amount { get; set; }
+        public double Balance { get; set; }          // Funded: its start balance; Payout: the balance after it
+        public double Gross { get; set; }            // Payout: how much left the account
+        public string Why { get; set; }
+        public PXSuggest() { Id = Guid.NewGuid().ToString("N"); Date = ""; Kind = ""; Type = ""; Firm = ""; Account = ""; FromEval = ""; Why = ""; }
+    }
+
+    // What U7 remembers about one real account. Kept after the account is gone, so its cost and result stay visible.
+    public class PXRecord
+    {
+        public string Account { get; set; }
+        public string Firm { get; set; }
+        public int SizeK { get; set; }
+        public string FirstSeen { get; set; }
+        public string Phase { get; set; }            // Eval | Funded | blank = not a prop account
+        public string Status { get; set; }           // Running | Passed | Failed | Paid out
+        public string PassedOn { get; set; }
+        public string ClosedOn { get; set; }
+        public string FundedAs { get; set; }         // on the eval: name of its funded account
+        public string FromEval { get; set; }         // on the funded account: name of its eval
+        public bool Asked { get; set; }              // its purchase was suggested, entered or refused already
+        public double Balance { get; set; }          // last settled balance while flat
+        public double Realized { get; set; }
+        public string SeenAt { get; set; }
+        public double Expect { get; set; }           // you entered a payout before the balance fell: this drop is already in the ledger
+        public string ExpectOn { get; set; }
+        public PXRecord() { Account = ""; Firm = ""; FirstSeen = ""; Phase = ""; Status = "Running"; PassedOn = ""; ClosedOn = ""; FundedAs = ""; FromEval = ""; SeenAt = ""; ExpectOn = ""; }
+    }
+
+    public class PXMonthly
+    {
+        public bool On { get; set; }
+        public string Name { get; set; }
+        public string Type { get; set; }
+        public string Firm { get; set; }
+        public double Amount { get; set; }
+        public int Day { get; set; }                 // day of the month; 31 = the last day
+        public string LastMonth { get; set; }        // yyyy-MM of the newest suggestion
+        public PXMonthly() { On = true; Name = ""; Type = "Data / platform fee"; Firm = ""; Day = 1; LastMonth = ""; }
+    }
+
+    public class PXStep
+    {
+        public string Level { get; set; }
+        public double Needed { get; set; }           // yours to change
+        public double Ruin5 { get; set; }            // suggested, from the simulation of 2026-12-29
+        public double Ruin1 { get; set; }
+        public PXStep() { Level = "New level"; }
+        public string Now                            // not saved
+        {
+            get { double have = PXBooks.Bankroll(); return Needed <= 0 ? "" : have >= Needed ? "\u2713 you have it" : "$" + (Needed - have).ToString("N0") + " short"; }
+        }
+        public static List<PXStep> Defaults()
+        {
+            return new List<PXStep>
+            {
+                new PXStep { Level = "1 a day on 25K", Needed = 4000, Ruin5 = 4000, Ruin1 = 5000 }, new PXStep { Level = "2 a day on 25K", Needed = 5000, Ruin5 = 5000, Ruin1 = 7000 },
+                new PXStep { Level = "5 a day on 25K", Needed = 6000, Ruin5 = 6000, Ruin1 = 8000 }, new PXStep { Level = "10 a day on 25K", Needed = 6000, Ruin5 = 6000, Ruin1 = 9000 },
+                new PXStep { Level = "10 a day on 50K", Needed = 10000, Ruin5 = 10000, Ruin1 = 16000 }
+            };
+        }
+    }
+
+    public class PXLine                              // one eval and the funded account it became
+    {
+        public string Account { get; set; }
+        public string Funded { get; set; }
+        public string Firm { get; set; }
+        public int SizeK { get; set; }
+        public string Bought { get; set; }
+        public string Result { get; set; }
+        public string Closed { get; set; }
+        public double Fees { get; set; }
+        public int PayoutCount { get; set; }
+        public double Payouts { get; set; }
+        public double Net { get { return Payouts - Fees; } }
+    }
+
+    public class PXMonth
+    {
+        public string Month { get; set; }
+        public int Bought { get; set; }
+        public int Passed { get; set; }
+        public int Failed { get; set; }
+        public double EvalFees { get; set; }
+        public double OtherFees { get; set; }
+        public int PayoutCount { get; set; }
+        public double Payouts { get; set; }
+        public double Net { get { return Payouts - EvalFees - OtherFees; } }
+    }
+
+    // One account as NinjaTrader shows it now.
+    public class PXReading { public string Name = ""; public bool Online, Flat, Sim; public double Eq, Realized; }
+
+    public static class PXBooks
+    {
+        public static List<PXSuggest> Open = new List<PXSuggest>();
+        public static List<PXRecord> Records = new List<PXRecord>();
+        public static List<PXMonthly> Monthly = new List<PXMonthly>();
+        public static List<PXStep> Steps = new List<PXStep>();
+        public static int Version;                   // goes up when the To confirm list changes
+        public static double SettleSec = 60;         // a balance must stand still this long, without a position, before U7 believes it
+        class Still { public double Eq, Realized; public bool Flat; public DateTime Since; }
+        static readonly Dictionary<string, Still> still = new Dictionary<string, Still>(StringComparer.OrdinalIgnoreCase);
+        static readonly HashSet<string> sims = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static DateTime lastTick = DateTime.MinValue, lastSave = DateTime.MinValue;
+        static readonly CultureInfo inv = CultureInfo.InvariantCulture;
+
+        // ---------------- storage (the caller holds PXStore.Gate)
+        public static void Load()
+        {
+            Open = PXCsv.Load<PXSuggest>("LedgerToConfirm.csv");
+            Records = PXCsv.Load<PXRecord>("LedgerAccounts.csv");
+            Monthly = PXCsv.Load<PXMonthly>("MonthlyCosts.csv");
+            Steps = File.Exists(Path.Combine(PXStore.Dir, "Bankroll.csv")) ? PXCsv.Load<PXStep>("Bankroll.csv") : PXStep.Defaults();
+            still.Clear(); Version++;
+        }
+        public static void SaveUser() { PXCsv.Save("MonthlyCosts.csv", Monthly); PXCsv.Save("Bankroll.csv", Steps); }
+        static void SaveOpen() { Version++; PXCsv.Save("LedgerToConfirm.csv", Open); }
+        static void SaveRecords() { PXCsv.Save("LedgerAccounts.csv", Records); lastSave = DateTime.Now; }
+
+        static bool Eq(string a, string b) { return string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase); }
+        static string Day(DateTime t) { return t.ToString("yyyy-MM-dd", inv); }
+        static PXRecord Find(string name) { return Records.FirstOrDefault(x => Eq(x.Account, name)); }
+        static PXRecord Get(string name, DateTime t)
+        {
+            PXRecord r = Find(name);
+            if (r == null) { r = new PXRecord { Account = name, FirstSeen = Day(t) }; Records.Add(r); }
+            return r;
+        }
+        static PXAccount Row(string name) { return PXStore.Accounts.FirstOrDefault(x => Eq(x.Account, name)); }
+        static bool Funded(PXAccount a) { return a != null && Eq(a.State, "Funded"); }
+
+        public static bool IsSim(string name)
+        {
+            string n = (name ?? "").Trim();
+            foreach (string p in new[] { "Sim", "Playback", "Backtest", "DEMO" }) if (n.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+            return n.Length == 0 || sims.Contains(n);
+        }
+
+        // ---------------- reading NinjaTrader
+        static PXReading ReadOne(Account a)
+        {
+            var r = new PXReading { Name = a.Name, Online = a.ConnectionStatus == ConnectionStatus.Connected, Flat = true };
+            r.Eq = a.Get(AccountItem.NetLiquidation, Currency.UsDollar); r.Realized = a.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
+            lock (a.Positions) foreach (Position p in a.Positions) if (p.MarketPosition != MarketPosition.Flat) r.Flat = false;
+            object pv = null;
+            try { PropertyInfo pi = a.GetType().GetProperty("Provider"); if (pi != null) pv = pi.GetValue(a, null); } catch { }
+            r.Sim = IsSim(a.Name) || (pv != null && (pv.ToString() == "Simulator" || pv.ToString() == "Playback"));
+            return r;
+        }
+
+        static PXReading ReadNow(string name)
+        {
+            try
+            {
+                Account x = null;
+                lock (Account.All) foreach (Account a in Account.All) if (Eq(a.Name, name)) x = a;
+                return x == null ? null : ReadOne(x);
+            }
+            catch { return null; }
+        }
+
+        // Called by the window every 2 seconds; also works while the engine is stopped.
+        public static void Tick()
+        {
+            if ((DateTime.Now - lastTick).TotalSeconds < 5) return;
+            lastTick = DateTime.Now;
+            if (!PXStore.B("LedgerWatch", true)) return;
+            var all = new List<Account>(); var now = new List<PXReading>();
+            lock (Account.All) foreach (Account a in Account.All) all.Add(a);
+            foreach (Account a in all) try { now.Add(ReadOne(a)); } catch { }
+            Scan(now, DateTime.Now);
+        }
+
+        // ---------------- finding things to suggest
+        public static void Scan(List<PXReading> now, DateTime t)
+        {
+            lock (PXStore.Gate)
+            {
+                bool changed = false; int open = Open.Count;
+                Due(t);
+                foreach (PXReading r in now)
+                {
+                    if (r.Sim) { sims.Add(r.Name); continue; }
+                    if (!r.Online || r.Eq <= 0) { still.Remove(r.Name); continue; }
+                    Still s;
+                    if (!still.TryGetValue(r.Name, out s) || Math.Abs(s.Eq - r.Eq) > 0.005 || Math.Abs(s.Realized - r.Realized) > 0.005 || s.Flat != r.Flat)
+                    { still[r.Name] = new Still { Eq = r.Eq, Realized = r.Realized, Flat = r.Flat, Since = t }; continue; }
+                    if (!r.Flat || (t - s.Since).TotalSeconds < SettleSec) continue;
+
+                    PXRecord c = Find(r.Name); PXAccount row = Row(r.Name);
+                    if (c == null) { c = Get(r.Name, t); changed = true; }
+                    if (row != null && !string.IsNullOrEmpty(row.Firm) && (row.Enabled || c.Phase.Length > 0))
+                    {
+                        string ph = Funded(row) ? "Funded" : "Eval";
+                        if (c.Firm != row.Firm || c.SizeK != row.SizeK || c.Phase != ph) { c.Firm = row.Firm; c.SizeK = row.SizeK; c.Phase = ph; changed = true; }
+                    }
+                    if (!c.Asked) { c.Asked = true; changed = true; NewAccount(c, row, r, t); }
+                    if (c.Balance > 0) Moved(c, row, r, t);
+                    if (Math.Abs(c.Balance - r.Eq) > 0.005 || Math.Abs(c.Realized - r.Realized) > 0.005) { c.Balance = r.Eq; c.Realized = r.Realized; changed = true; }
+                    c.SeenAt = t.ToString("yyyy-MM-dd HH:mm", inv);
+                }
+                if (Open.Count != open) SaveOpen();      // first the suggestion, then the balance it came from: a crash in between never loses one
+                if (changed || (DateTime.Now - lastSave).TotalMinutes > 10) SaveRecords();
+            }
+        }
+
+        static bool Todo(string action, string account) { return PXStore.Todos.Any(x => x.Action == action && Eq(x.Account, account)); }
+
+        // Evals that passed and have no funded account yet, oldest first.
+        public static List<string> Waiting(string except)
+        {
+            lock (PXStore.Gate)
+                return PXStore.Todos.Where(x => x.Action == "ACTIVATE FUNDED").Select(x => Row(x.Account))
+                    .Where(a => a != null && a.Enabled && !Funded(a) && !IsSim(a.Account) && !Open.Any(o => o.Id != except && o.Kind == "Funded" && Eq(o.FromEval, a.Account))).Select(a => a.Account).Distinct().ToList();
+        }
+
+        static void NewAccount(PXRecord c, PXAccount row, PXReading r, DateTime t)
+        {
+            if (Funded(row) || PXStore.Ledger.Any(l => Eq(l.Account, r.Name) && (l.Type == "Eval fee" || l.Type == "Activation fee"))) return;
+            int size = row != null && row.SizeK > 0 ? row.SizeK : new[] { 25, 50, 100, 150, 300 }.OrderBy(z => Math.Abs(z - r.Eq / 1000)).First();
+            string firm = row != null && !string.IsNullOrEmpty(row.Firm) ? row.Firm : GuessFirm(r.Name, size);
+            PXFirm f = PXStore.FindFirm(firm);
+            var s = new PXSuggest { Date = Day(t), Account = r.Name, SizeK = size, Firm = firm, Balance = r.Eq };
+            PXAccount ev = row != null && row.Enabled ? null : Waiting("").Select(Row).FirstOrDefault(a => a.SizeK == size && (f == null || Eq(CompanyOf(a.Firm), f.Company)));
+            if (ev != null) AsFunded(s, ev.Account); else AsEval(s);
+            Open.Add(s);
+        }
+
+        static string CompanyOf(string firm) { PXFirm f = PXStore.FindFirm(firm ?? ""); return f == null ? "" : f.Company; }
+
+        public static void AsEval(PXSuggest s)
+        {
+            PXFirm f = PXStore.FindFirm(s.Firm ?? "");
+            s.Kind = "Eval"; s.Type = "Eval fee"; s.FromEval = ""; s.Amount = f == null ? 0 : f.EvalFee;
+            PXLedger twin = Twin(PXStore.Ledger, s);
+            if (twin != null) s.Amount = twin.Amount;
+            s.Why = twin != null ? "New account. You typed this fee on " + twin.Date + " already: the tick only adds the account name to that entry."
+                : "New account in NinjaTrader" + (f == null ? ". Pick the firm plan." : f.PriceMine ? ", at your price for this plan." : ", at U7's price for this plan. Correct it if you paid something else.");
+        }
+
+        public static void AsFunded(PXSuggest s, string eval)
+        {
+            PXAccount a = Row(eval); PXFirm f = PXStore.FindFirm(a == null ? "" : a.Firm);
+            s.Kind = "Funded"; s.Type = "Activation fee"; s.FromEval = eval; s.Amount = f == null ? 0 : f.ActivationFee;
+            if (a != null) { s.Firm = a.Firm; s.SizeK = a.SizeK; }
+            s.Why = "Funded account of " + eval + ", which passed. The tick sets it up as funded and switches it on" + (Eq(eval, s.Account) ? "." : ", and switches the eval off.");
+        }
+
+        // Prop firms start their account names the same way: look at your other accounts first, then for the firm's name in it.
+        public static string GuessFirm(string name, int size)
+        {
+            string head = Letters(name); PXFirm best = null;
+            if (head.Length >= 3)
+                foreach (string x in PXStore.Accounts.Where(a => !Eq(a.Account, name) && Letters(a.Account) == head).Select(a => a.Firm).Concat(Records.Where(c => !Eq(c.Account, name) && Letters(c.Account) == head).Select(c => c.Firm)))
+                {
+                    PXFirm f = PXStore.FindFirm(x ?? "");
+                    if (f == null) continue;
+                    PXFirm same = f.SizeK == size ? f : PXStore.Firms.FirstOrDefault(y => y.Company == f.Company && y.Plan == f.Plan && y.SizeK == size);
+                    if (same != null) best = same;
+                }
+            if (best == null) best = PXStore.Firms.FirstOrDefault(f => f.SizeK == size && (f.Company ?? "").Length > 2 && name.IndexOf(f.Company, StringComparison.OrdinalIgnoreCase) >= 0);
+            return best == null ? "" : best.Firm;
+        }
+        static string Letters(string s) { return new string((s ?? "").TakeWhile(char.IsLetter).ToArray()).ToUpperInvariant(); }
+
+        // The balance changed while the account was flat. Trades explain it through the realized profit; what is left over may be a payout.
+        static void Moved(PXRecord c, PXAccount row, PXReading r, DateTime t)
+        {
+            double d = c.Balance - r.Eq;
+            if (row == null) return;
+            double rd = r.Realized - c.Realized; DateTime was;
+            bool seen = DateTime.TryParse(c.SeenAt, out was);
+            bool sameDay = seen && PXPayout.TradingDay(c.SeenAt) == PXPayout.TradingDay(t.ToString("yyyy-MM-dd HH:mm", inv));
+            // NinjaTrader starts the realized profit at 0 again each day, and when an account is set back
+            double drop = Math.Abs(rd) < 0.01 || Math.Abs(r.Realized) < 0.01 ? d : sameDay ? Math.Min(d + rd, d + r.Realized) : d + r.Realized;
+            bool traded = Math.Abs(rd) >= 0.01 && Math.Abs(r.Realized) >= 0.01;
+            PXFirm f = PXStore.FindFirm(row.Firm ?? "");
+            if (c.Expect > 0)
+            {
+                DateTime on; bool old = DateTime.TryParse(c.ExpectOn, out on) && (t - on).TotalDays > 21;
+                if (old || Math.Abs(drop - c.Expect) <= Math.Max(5, 0.03 * c.Expect)) { c.Expect = 0; c.ExpectOn = ""; if (!old) return; }
+            }
+            double init = PXRisk.InitialBalance(row);
+            if (!Funded(row))
+            {
+                // some firms go on with the same account name: the profit is taken off and the balance is back at the start
+                if (row.Enabled && drop > 20 && Math.Abs(r.Eq - init) <= 1 && Waiting("").Any(x => Eq(x, row.Account)))
+                { var u = new PXSuggest { Date = Day(t), Account = row.Account, SizeK = row.SizeK, Firm = row.Firm, Balance = r.Eq }; AsFunded(u, row.Account); Open.Add(u); }
+                return;
+            }
+            double least = Math.Max(20, f == null ? 0 : 0.5 * f.PayoutMin) + (traded ? Math.Max(150, 0.2 * Math.Abs(r.Realized)) : 0);
+            if (drop < least || drop > c.Balance - init + 1) return;   // a payout never takes more than the profit
+            double split = f != null && f.SplitPct > 0 ? f.SplitPct / 100 : 1;
+            var s = new PXSuggest { Date = Day(t), Kind = "Payout", Type = "Payout", Account = row.Account, Firm = row.Firm, SizeK = row.SizeK, Gross = Math.Round(drop, 2), Amount = Math.Round(drop * split, 2), Balance = r.Eq };
+            PXLedger twin = Twin(PXStore.Ledger, s);
+            s.Why = "$" + drop.ToString("N2", inv) + " left the account without a trade; your share is " + (split * 100).ToString("0.#", inv) + "%." +
+                (PXStore.Todos.Any(x => !x.Done && x.Action == "REQUEST PAYOUT" && Eq(x.Account, row.Account)) ? "" : " U7 had no payout waiting here, so check it.") +
+                (seen && (t - was).TotalMinutes > 15 ? " U7 did not see this account from " + c.SeenAt + " on: a trade made in that time could look the same." : "") +
+                (twin != null ? " You typed a payout like this on " + twin.Date + ": the tick replaces that entry, so it counts once." : "");
+            Open.Add(s);
+        }
+
+        // An entry you typed by hand for the same thing, or null.
+        static PXLedger Twin(IEnumerable<PXLedger> ledger, PXSuggest s)
+        {
+            DateTime at, d; if (!DateTime.TryParse(s.Date, out at)) return null;
+            foreach (PXLedger l in ledger)
+            {
+                if (!string.IsNullOrEmpty(l.Source) || l.Type != s.Type || !DateTime.TryParse(l.Date, out d) || Math.Abs((at - d).TotalDays) > 14) continue;
+                if (s.Kind == "Eval" && (Eq(l.Account, s.Account) || (string.IsNullOrEmpty(l.Account) && !string.IsNullOrEmpty(s.Firm) && Eq(l.Firm, s.Firm)))) return l;
+                if (s.Kind == "Funded" && (Eq(l.Account, s.Account) || Eq(l.Account, s.FromEval))) return l;
+                if (s.Kind == "Payout" && !(l.Note ?? "").StartsWith("payout ") && Math.Abs(l.Amount - s.Amount) <= Math.Max(2, 0.02 * s.Amount) &&
+                    (Eq(l.Account, s.Account) || (string.IsNullOrEmpty(l.Account) && Eq(l.Firm, s.Firm)))) return l;
+            }
+            return null;
+        }
+
+        static void Due(DateTime t)
+        {
+            bool save = false;
+            foreach (PXMonthly m in Monthly)
+            {
+                if (!m.On || m.Amount <= 0) continue;
+                DateTime last; int day = Math.Max(1, m.Day);
+                Func<DateTime, DateTime> on = x => new DateTime(x.Year, x.Month, Math.Min(day, DateTime.DaysInMonth(x.Year, x.Month)));
+                var first = new DateTime(t.Year, t.Month, 1);
+                if (!DateTime.TryParseExact(m.LastMonth ?? "", "yyyy-MM", inv, DateTimeStyles.None, out last))
+                { last = on(first) < t.Date ? first : first.AddMonths(-1); m.LastMonth = last.ToString("yyyy-MM", inv); save = true; }   // new row: starts at its next day
+                if (last < first.AddMonths(-12)) last = first.AddMonths(-12);
+                for (DateTime x = last.AddMonths(1); on(x) <= t.Date; x = x.AddMonths(1))
+                {
+                    Open.Add(new PXSuggest { Date = Day(on(x)), Kind = "Monthly", Type = string.IsNullOrEmpty(m.Type) ? "Data / platform fee" : m.Type, Firm = m.Firm ?? "", Amount = m.Amount, Why = "Monthly cost" + (string.IsNullOrEmpty(m.Name) ? "" : ": " + m.Name) });
+                    m.LastMonth = x.ToString("yyyy-MM", inv); save = true;
+                }
+            }
+            if (save) PXCsv.Save("MonthlyCosts.csv", Monthly);
+        }
+
+        // ---------------- your answer
+        // Puts a suggestion into the ledger, with everything the "Eval passed" and "Payout taken" buttons do. Error text, empty when it worked.
+        public static string Confirm(IList<PXAccount> rows, IList<PXLedger> ledger, PXSuggest s, double amount, bool remember)
+        {
+            if (!Open.Contains(s)) return "This one is already dealt with.";
+            if (amount < 0 || (amount == 0 && s.Kind != "Funded")) return "Enter the amount.";
+            PXFirm f = PXStore.FindFirm(s.Firm ?? ""); PXAccount a = rows.FirstOrDefault(x => Eq(x.Account, s.Account));
+            PXLedger twin = Twin(ledger, s); string err;
+            amount = Math.Round(amount, 2);
+            if (s.Kind == "Eval")
+            {
+                if (f == null) return "Pick the firm plan first.";
+                if (twin != null) { twin.Account = s.Account; twin.Amount = amount; twin.SizeK = f.SizeK; twin.Source = "you, account by U7"; }
+                else ledger.Insert(0, new PXLedger { Date = s.Date, Type = s.Type, Firm = f.Firm, Account = s.Account, SizeK = f.SizeK, Amount = amount, Source = "U7" });
+                if (a == null) rows.Add(new PXAccount { Account = s.Account, Firm = f.Firm, SizeK = f.SizeK, StartBalance = f.SizeK * 1000, Enabled = false });
+                else if (string.IsNullOrEmpty(a.Firm)) { a.Firm = f.Firm; a.SizeK = f.SizeK; a.StartBalance = f.SizeK * 1000; }
+                if (remember) { f.EvalFee = amount; f.PriceMine = true; }
+                lock (PXStore.Gate) { PXRecord c = Get(s.Account, DateTime.Now); c.Asked = true; c.Phase = "Eval"; c.Firm = f.Firm; c.SizeK = f.SizeK; c.FirstSeen = s.Date; }
+            }
+            else if (s.Kind == "Funded")
+            {
+                int n = ledger.Count; err = PXPhase.Passed(rows, ledger, rows.FirstOrDefault(x => Eq(x.Account, s.FromEval)), s.Account, s.Balance, amount);
+                if (err.Length > 0) return err;
+                if (ledger.Count > n) { ledger[0].Date = twin != null ? twin.Date : s.Date; ledger[0].Source = "U7"; if (twin != null) ledger.Remove(twin); }
+                if (remember && f != null) { f.ActivationFee = amount; f.PriceMine = true; }
+            }
+            else if (s.Kind == "Payout")
+            {
+                err = PXPhase.Paid(ledger, a, f, amount, s.Balance);
+                if (err.Length > 0) return err;
+                ledger[0].Date = twin != null ? twin.Date : s.Date; ledger[0].Source = "U7"; a.CycleStart = s.Date;
+                if (twin != null) ledger.Remove(twin);
+            }
+            else ledger.Insert(0, new PXLedger { Date = s.Date, Type = s.Type, Firm = s.Firm, Amount = amount, Note = s.Why, Source = "U7" });
+            lock (PXStore.Gate)
+            {
+                if (s.Kind == "Funded" || s.Kind == "Payout") { PXRecord c = Find(s.Account); if (c != null) c.Expect = 0; }   // the balance has moved already
+                Open.Remove(s); SaveOpen(); SaveRecords();
+            }
+            return "";
+        }
+
+        // Another plan, or "this is the funded account of that eval" / "this is a new eval" (eval blank).
+        public static void Change(PXSuggest s, string firm, string eval)
+        {
+            lock (PXStore.Gate)
+            {
+                if (!Open.Contains(s)) return;
+                if (!string.IsNullOrEmpty(eval)) AsFunded(s, eval);
+                else { if (firm != null) s.Firm = firm; PXFirm f = PXStore.FindFirm(s.Firm ?? ""); if (f != null) s.SizeK = f.SizeK; AsEval(s); }
+                SaveOpen();
+            }
+        }
+
+        public static void Dismiss(PXSuggest s) { lock (PXStore.Gate) if (Open.Remove(s)) SaveOpen(); }
+
+        // ---------------- what happened to an account
+        // Both are called for the buttons and for confirmed suggestions, so one event is never suggested after you entered it.
+        public static void OnPassed(string eval, string funded, PXAccount to, double start)
+        {
+            if (IsSim(funded)) return;
+            PXReading now = ReadNow(funded);
+            lock (PXStore.Gate)
+            {
+                DateTime t = DateTime.Now; PXRecord e = Get(eval, t), c = Get(funded, t);
+                e.PassedOn = Day(t); e.Asked = c.Asked = true;
+                if (e != c) { e.Status = "Passed"; e.Phase = "Eval"; e.ClosedOn = ""; e.FundedAs = funded; if (e.Firm.Length == 0) { e.Firm = to.Firm; e.SizeK = to.SizeK; } c.FromEval = eval; }
+                c.Phase = "Funded"; c.Status = "Running"; c.ClosedOn = ""; c.Firm = to.Firm; c.SizeK = to.SizeK;
+                Rebase(c, now, start);
+                if (Open.RemoveAll(x => (x.Kind == "Funded" && Eq(x.FromEval, eval)) || (x.Kind == "Eval" && e != c && Eq(x.Account, funded))) > 0) SaveOpen();
+                SaveRecords();
+            }
+        }
+
+        public static void OnPaid(PXAccount a, double balance)
+        {
+            if (IsSim(a.Account)) return;
+            PXReading now = ReadNow(a.Account);
+            lock (PXStore.Gate)
+            {
+                PXRecord c = Get(a.Account, DateTime.Now);
+                c.Asked = true; c.Phase = "Funded"; c.Firm = a.Firm; c.SizeK = a.SizeK; c.Status = a.Enabled ? "Running" : "Paid out"; c.ClosedOn = a.Enabled ? "" : Day(DateTime.Now);
+                bool seen = Open.RemoveAll(x => x.Kind == "Payout" && Eq(x.Account, a.Account)) > 0;
+                Rebase(c, now, seen ? double.MaxValue : balance);
+                if (seen) SaveOpen();
+                SaveRecords();
+            }
+        }
+
+        // From here on U7 compares with the balance of now. If NinjaTrader still shows more than you entered, the difference is expected to leave.
+        static void Rebase(PXRecord c, PXReading now, double entered)
+        {
+            c.Expect = 0; c.ExpectOn = "";
+            if (now == null || now.Eq <= 0) return;
+            c.Balance = now.Eq; c.Realized = now.Realized; c.SeenAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm", inv);
+            if (now.Eq - entered > 20) { c.Expect = Math.Round(now.Eq - entered, 2); c.ExpectOn = Day(DateTime.Now); }
+        }
+
+        public static void Failed(PXAccount a)
+        {
+            if (IsSim(a.Account)) return;
+            lock (PXStore.Gate)
+            {
+                PXRecord c = Get(a.Account, DateTime.Now);
+                if (c.Status == "Failed") return;
+                c.Phase = Funded(a) ? "Funded" : "Eval"; if (c.Firm.Length == 0) { c.Firm = a.Firm ?? ""; c.SizeK = a.SizeK; }
+                c.Status = "Failed"; c.ClosedOn = Day(DateTime.Now); SaveRecords();
+            }
+        }
+
+        public static void Reopened(string account)
+        {
+            lock (PXStore.Gate) { PXRecord c = Find(account); if (c != null && c.Status == "Failed") { c.Status = "Running"; c.ClosedOn = ""; SaveRecords(); } }
+        }
+
+        // Your correction in the table: the last account of that line failed, or is still running.
+        public static void Mark(PXLine l, bool failed)
+        {
+            lock (PXStore.Gate)
+            {
+                PXRecord c = Find(string.IsNullOrEmpty(l.Funded) ? l.Account : l.Funded);
+                if (c == null) { c = Get(l.Account, DateTime.Now); c.Asked = true; c.Firm = l.Firm ?? ""; c.SizeK = l.SizeK; }
+                if (c.Phase.Length == 0) c.Phase = Funded(Row(c.Account)) ? "Funded" : "Eval";
+                c.Status = failed ? "Failed" : "Running"; c.ClosedOn = failed ? Day(DateTime.Now) : ""; SaveRecords();
+            }
+        }
+
+        // ---------------- totals
+        public static double Bankroll()
+        {
+            lock (PXStore.Gate) return PXStore.D("BankrollStart", 5000) + PXStore.Ledger.Sum(l => l.PayoutAmount - l.FeeAmount);
+        }
+
+        static bool In(string date, DateTime from, DateTime to) { DateTime d; return DateTime.TryParse(date, out d) && d.Date >= from.Date && d.Date <= to.Date; }
+
+        static string ResultOf(PXRecord e, PXRecord f)
+        {
+            PXRecord c = f ?? e;
+            if (c.Phase == "Funded") return c.Status == "Failed" ? "Funded, lost" : c.Status == "Paid out" ? "All payouts taken" : "Funded, running";
+            return c.Status == "Failed" ? "Eval failed" : c.Status == "Passed" ? "Eval passed" : "Eval running";
+        }
+
+        // One line per eval, together with the funded account it became. Money without a known account comes last, so the lines add up to the ledger.
+        public static List<PXLine> Lines(DateTime from, DateTime to)
+        {
+            lock (PXStore.Gate)
+            {
+                var res = new List<PXLine>(); var byName = new Dictionary<string, PXLine>(StringComparer.OrdinalIgnoreCase); var keep = new HashSet<PXLine>();
+                foreach (PXRecord c in Records.Where(x => x.Phase.Length > 0).OrderBy(x => x.FromEval.Length > 0))
+                {
+                    if (c.FromEval.Length > 0 && byName.ContainsKey(c.FromEval)) continue;   // on the line of its eval
+                    PXRecord f = c.FundedAs.Length > 0 ? Find(c.FundedAs) : null;
+                    var l = new PXLine { Account = c.Account, Funded = f != null ? f.Account : "", Firm = c.Firm, SizeK = c.SizeK, Bought = c.FirstSeen, Result = ResultOf(c, f), Closed = (f ?? c).ClosedOn };
+                    byName[c.Account] = l; if (f != null) byName[f.Account] = l;
+                    res.Add(l); if (In(l.Bought, from, to) || In(l.Closed, from, to)) keep.Add(l);
+                }
+                var none = new PXLine { Account = "(no account)", Firm = "", Bought = "", Result = "", Funded = "", Closed = "" };
+                foreach (PXLedger x in PXStore.Ledger)
+                {
+                    if (!In(x.Date, from, to)) continue;
+                    PXLine l;
+                    if (string.IsNullOrEmpty(x.Account)) l = none;
+                    else if (!byName.TryGetValue(x.Account.Trim(), out l))
+                    {
+                        PXAccount a = Row(x.Account);
+                        l = byName[x.Account.Trim()] = new PXLine { Account = x.Account.Trim(), Funded = "", Firm = x.Firm, SizeK = x.SizeK, Bought = x.Type == "Eval fee" ? x.Date : "", Closed = "", Result = a == null ? "" : Funded(a) ? "Funded" : "Eval" };
+                        res.Add(l);
+                    }
+                    l.Fees += x.FeeAmount; l.Payouts += x.PayoutAmount; if (x.IsPayout) l.PayoutCount++;
+                    keep.Add(l);
+                }
+                res = res.Where(keep.Contains).OrderByDescending(x => x.Bought).ToList();
+                if (keep.Contains(none)) res.Add(none);
+                return res;
+            }
+        }
+
+        // Evals that ended: passed or failed.
+        public static void Ended(string firm, out int passed, out int failed)
+        {
+            lock (PXStore.Gate)
+            {
+                var r = Records.Where(c => firm == null || Eq(c.Firm, firm)).ToList();
+                passed = r.Count(c => c.PassedOn.Length > 0); failed = r.Count(c => c.PassedOn.Length == 0 && c.Phase == "Eval" && c.Status == "Failed");
+            }
+        }
+
+        public static List<PXMonth> Months(DateTime from, DateTime to)
+        {
+            lock (PXStore.Gate)
+            {
+                var res = new SortedDictionary<string, PXMonth>(StringComparer.Ordinal);
+                Func<string, PXMonth> at = date => { DateTime d = DateTime.Parse(date); string k = d.ToString("yyyy-MM", inv); PXMonth m; if (!res.TryGetValue(k, out m)) res[k] = m = new PXMonth { Month = k }; return m; };
+                foreach (PXLedger l in PXStore.Ledger)
+                {
+                    if (!In(l.Date, from, to)) continue;
+                    PXMonth m = at(l.Date);
+                    if (l.Type == "Eval fee") { m.Bought++; m.EvalFees += l.FeeAmount; } else m.OtherFees += l.FeeAmount;
+                    m.Payouts += l.PayoutAmount; if (l.IsPayout) m.PayoutCount++;
+                }
+                foreach (PXRecord c in Records)
+                {
+                    if (In(c.PassedOn, from, to)) at(c.PassedOn).Passed++;
+                    else if (c.PassedOn.Length == 0 && c.Phase == "Eval" && c.Status == "Failed" && In(c.ClosedOn, from, to)) at(c.ClosedOn).Failed++;
+                }
+                return res.Values.ToList();
+            }
+        }
+
+        // ---------------- export: one Excel file with three sheets
+        public static int Export(string path, DateTime from, DateTime to)
+        {
+            List<PXLedger> rows; lock (PXStore.Gate) rows = PXStore.Ledger.Where(l => In(l.Date, from, to)).OrderBy(l => l.Date).ToList();
+            var a = new PXSheet { Name = "Entries", Heads = new[] { "Date", "Type", "Firm plan", "Account", "Size (K)", "Money in $", "Money out $", "Note", "Entered by" }, Widths = new[] { 12, 20, 24, 26, 9, 13, 13, 40, 26 }, Sum = new[] { 5, 6 } };
+            foreach (PXLedger l in rows)
+            {
+                double plus = l.IsPayout || l.IsRefund ? l.Amount : 0;
+                a.Rows.Add(new object[] { DateTime.Parse(l.Date).Date, l.Type, l.Firm, l.Account, l.SizeK > 0 ? (object)l.SizeK : null, plus > 0 ? (object)plus : null, plus > 0 ? null : (object)l.Amount, l.Note, string.IsNullOrEmpty(l.Source) ? "you" : l.Source });
+            }
+            var b = new PXSheet { Name = "By month", Heads = new[] { "Month", "Evals bought", "Evals passed", "Evals failed", "Payouts", "Payouts $", "Eval fees $", "Other costs $", "Profit $" }, Widths = new[] { 11, 13, 13, 13, 10, 14, 14, 14, 14 }, Sum = new[] { 1, 2, 3, 4, 5, 6, 7, 8 } };
+            foreach (PXMonth m in Months(from, to)) b.Rows.Add(new object[] { m.Month, m.Bought, m.Passed, m.Failed, m.PayoutCount, m.Payouts, m.EvalFees, m.OtherFees, m.Net });
+            var c = new PXSheet { Name = "By account", Heads = new[] { "Account", "Funded account", "Firm plan", "Size (K)", "Bought", "Result", "Closed", "Payouts", "Payouts $", "Cost $", "Profit $" }, Widths = new[] { 26, 26, 24, 9, 12, 20, 12, 10, 14, 14, 14 }, Sum = new[] { 7, 8, 9, 10 } };
+            foreach (PXLine l in Lines(from, to)) c.Rows.Add(new object[] { l.Account, l.Funded, l.Firm, l.SizeK > 0 ? (object)l.SizeK : null, DateOf(l.Bought), l.Result, DateOf(l.Closed), l.PayoutCount, l.Payouts, l.Fees, l.Net });
+            PXXlsx.Write(path, new[] { a, b, c });
+            return rows.Count;
+        }
+        static object DateOf(string s) { DateTime d; return DateTime.TryParse(s, out d) ? (object)d.Date : null; }
+    }
+
+    public class PXSheet { public string Name; public string[] Heads; public int[] Widths, Sum; public List<object[]> Rows = new List<object[]>(); }
+
+    // Writes a plain .xlsx: a zip file (not compressed) with a few xml files in it. Needs no extra library.
+    public static class PXXlsx
+    {
+        const string Main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main", Rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships", Ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
+
+        static string X(string s)
+        {
+            var b = new System.Text.StringBuilder();
+            foreach (char ch in s ?? "") b.Append(ch == '&' ? "&amp;" : ch == '<' ? "&lt;" : ch == '>' ? "&gt;" : ch == '"' ? "&quot;" : ch < ' ' || ch >= '\uFFFE' ? " " : ch.ToString());
+            return b.ToString();
+        }
+
+        // ---- the zip part
+        static uint Crc(byte[] d)
+        {
+            uint c = 0xFFFFFFFF;
+            foreach (byte x in d) { c ^= x; for (int i = 0; i < 8; i++) c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320 : c >> 1; }
+            return ~c;
+        }
+
+        static void Zip(Stream to, IList<KeyValuePair<string, string>> files)
+        {
+            var w = new BinaryWriter(to); var index = new MemoryStream(); var ix = new BinaryWriter(index); uint at = 0;
+            foreach (KeyValuePair<string, string> f in files)
+            {
+                byte[] name = System.Text.Encoding.ASCII.GetBytes(f.Key), data = new System.Text.UTF8Encoding(false).GetBytes("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" + f.Value);
+                var h = new MemoryStream(); var hw = new BinaryWriter(h);       // the fields both headers share; date = 1980-01-01
+                hw.Write((ushort)20); hw.Write((ushort)0); hw.Write((ushort)0); hw.Write((ushort)0); hw.Write((ushort)33); hw.Write(Crc(data)); hw.Write((uint)data.Length); hw.Write((uint)data.Length); hw.Write((ushort)name.Length); hw.Write((ushort)0);
+                byte[] head = h.ToArray();
+                w.Write(0x04034b50u); w.Write(head); w.Write(name); w.Write(data);
+                ix.Write(0x02014b50u); ix.Write((ushort)20); ix.Write(head); ix.Write((ushort)0); ix.Write((ushort)0); ix.Write((ushort)0); ix.Write(0u); ix.Write(at); ix.Write(name);
+                at += (uint)(4 + head.Length + name.Length + data.Length);
+            }
+            byte[] list = index.ToArray(); w.Write(list);
+            w.Write(0x06054b50u); w.Write((ushort)0); w.Write((ushort)0); w.Write((ushort)files.Count); w.Write((ushort)files.Count); w.Write((uint)list.Length); w.Write(at); w.Write((ushort)0);
+            w.Flush();
+        }
+
+        static string Cell(int col, int row, object v, bool bold)
+        {
+            string at = " r=\"" + (char)('A' + col) + row + "\""; CultureInfo inv = CultureInfo.InvariantCulture;
+            if (v is DateTime) return "<c" + at + " s=\"2\"><v>" + ((DateTime)v).ToOADate().ToString(inv) + "</v></c>";
+            if (v is int) return "<c" + at + " s=\"" + (bold ? 6 : 5) + "\"><v>" + ((int)v).ToString(inv) + "</v></c>";
+            if (v is double) return "<c" + at + " s=\"" + (bold ? 4 : 3) + "\"><v>" + ((double)v).ToString("0.00", inv) + "</v></c>";
+            string s = v as string;
+            return string.IsNullOrEmpty(s) ? "" : "<c" + at + " t=\"inlineStr\"" + (bold ? " s=\"1\"" : "") + "><is><t xml:space=\"preserve\">" + X(s) + "</t></is></c>";
+        }
+
+        public static void Write(string path, IList<PXSheet> sheets)
+        {
+            var files = new List<KeyValuePair<string, string>>(); Action<string, string> part = (name, xml) => files.Add(new KeyValuePair<string, string>(name, xml));
+            string list = "", types = "", rels = ""; const string Pk = "http://schemas.openxmlformats.org/package/2006/";
+            for (int i = 1; i <= sheets.Count; i++)
+            {
+                list += "<sheet name=\"" + X(sheets[i - 1].Name) + "\" sheetId=\"" + i + "\" r:id=\"rId" + i + "\"/>";
+                types += "<Override PartName=\"/xl/worksheets/sheet" + i + ".xml\" ContentType=\"" + Ct + "worksheet+xml\"/>";
+                rels += "<Relationship Id=\"rId" + i + "\" Type=\"" + Rel + "/worksheet\" Target=\"worksheets/sheet" + i + ".xml\"/>";
+            }
+            part("[Content_Types].xml", "<Types xmlns=\"" + Pk + "content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"" + Ct + "sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"" + Ct + "styles+xml\"/>" + types + "</Types>");
+            part("_rels/.rels", "<Relationships xmlns=\"" + Pk + "relationships\"><Relationship Id=\"rId1\" Type=\"" + Rel + "/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>");
+            part("xl/workbook.xml", "<workbook xmlns=\"" + Main + "\" xmlns:r=\"" + Rel + "\"><sheets>" + list + "</sheets></workbook>");
+            part("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"" + Pk + "relationships\">" + rels + "<Relationship Id=\"rId" + (sheets.Count + 1) + "\" Type=\"" + Rel + "/styles\" Target=\"styles.xml\"/></Relationships>");
+            string money = "numFmtId=\"164\"", xf = " xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\"/>";
+            part("xl/styles.xml", "<styleSheet xmlns=\"" + Main + "\"><numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"#,##0.00;[Red]\\-#,##0.00\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy\\-mm\\-dd\"/></numFmts>" +
+                "<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>" +
+                "<fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFDCE6F1\"/><bgColor indexed=\"64\"/></patternFill></fill></fills>" +
+                "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>" +
+                "<cellXfs count=\"7\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"" + xf + "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\"" + xf + "<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\"" + xf +
+                "<xf " + money + " fontId=\"0\" fillId=\"0\" borderId=\"0\"" + xf + "<xf " + money + " fontId=\"1\" fillId=\"2\" borderId=\"0\"" + xf + "<xf numFmtId=\"1\" fontId=\"0\" fillId=\"0\" borderId=\"0\"" + xf + "<xf numFmtId=\"1\" fontId=\"1\" fillId=\"2\" borderId=\"0\"" + xf +
+                "</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>");
+            for (int i = 0; i < sheets.Count; i++)
+            {
+                PXSheet s = sheets[i]; int n = s.Heads.Length, last = s.Rows.Count + 1; var b = new System.Text.StringBuilder();
+                b.Append("<worksheet xmlns=\"" + Main + "\"><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><cols>");
+                for (int c = 0; c < n; c++) b.Append("<col min=\"" + (c + 1) + "\" max=\"" + (c + 1) + "\" width=\"" + s.Widths[c] + "\" customWidth=\"1\"/>");
+                b.Append("</cols><sheetData><row r=\"1\">");
+                for (int c = 0; c < n; c++) b.Append(Cell(c, 1, s.Heads[c], true));
+                b.Append("</row>");
+                for (int r = 0; r < s.Rows.Count; r++)
+                {
+                    b.Append("<row r=\"" + (r + 2) + "\">");
+                    for (int c = 0; c < n; c++) b.Append(Cell(c, r + 2, s.Rows[r][c], false));
+                    b.Append("</row>");
+                }
+                if (s.Rows.Count > 0)
+                {
+                    b.Append("<row r=\"" + (last + 1) + "\">" + Cell(0, last + 1, "Total", true));
+                    for (int c = 1; c < n; c++)
+                        if (Array.IndexOf(s.Sum, c) >= 0)
+                        {
+                            bool whole = s.Rows.All(x => x[c] == null || x[c] is int); double v = s.Rows.Sum(x => x[c] == null ? 0 : Convert.ToDouble(x[c]));
+                            string col = ((char)('A' + c)).ToString();
+                            b.Append(Cell(c, last + 1, whole ? (object)(int)v : v, true).Replace("><v>", "><f>SUM(" + col + "2:" + col + last + ")</f><v>"));
+                        }
+                    b.Append("</row>");
+                }
+                b.Append("</sheetData>" + (s.Rows.Count > 0 ? "<autoFilter ref=\"A1:" + (char)('A' + n - 1) + last + "\"/>" : "") + "</worksheet>");
+                part("xl/worksheets/sheet" + (i + 1) + ".xml", b.ToString());
+            }
+            string tmp = path + ".tmp";
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write)) Zip(fs, files);
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(tmp, path);
+        }
+    }
+
+    // Real results next to what the simulation expects of the same plans, prices and Risk & RR rows.
+    public class PXRealRow
+    {
+        public string Plan { get; set; }
+        public int Bought { get; set; }
+        public string Ended { get; set; }
+        public string PassYou { get; set; }
+        public string PassPlan { get; set; }
+        public string PassCareful { get; set; }
+        public string BackYou { get; set; }
+        public string BackPlan { get; set; }
+        public string BackCareful { get; set; }
+        public string Says { get; set; }
+    }
+
+    public static class PXReal
+    {
+        public class Sim { public double Pass, Pass2, Pay, Pay2, Cost, Cost2; }
+        public const int Enough = 20;                // finished evals before U7 judges the pass rate
+
+        static readonly Dictionary<string, Sim> done = new Dictionary<string, Sim>();
+        static readonly HashSet<string> cannot = new HashSet<string>();
+        static volatile bool busy;
+
+        // Simulates the plans that are not known yet, in the background and at low priority.
+        public static void Simulate()
+        {
+            if (busy) return;
+            List<PXFirm> todo = Plans().Where(f => Plan(f, false) == null && !Cannot(f)).ToList();
+            if (todo.Count == 0) return;
+            busy = true;
+            var th = new Thread(() =>
+            {
+                try { foreach (PXFirm f in todo) { Sim s = null; try { s = Plan(f, true); } catch (Exception ex) { PXStore.Log("ledger", "simulating " + f.Firm + ": " + ex.Message); } if (s == null) lock (done) cannot.Add(f.Firm); } }
+                finally { busy = false; }
+            });
+            th.IsBackground = true; th.Priority = ThreadPriority.BelowNormal; th.Start();
+        }
+        static bool Cannot(PXFirm f) { lock (done) return cannot.Contains(f.Firm); }
+        static string Key(PXFirm f, PXCell[] c)
+        {
+            return string.Join("|", typeof(PXFirm).GetProperties().Where(p => p.CanWrite && p.Name != "RulesVerified" && p.Name != "PriceMine").Select(p => Convert.ToString(p.GetValue(f, null), CultureInfo.InvariantCulture)).ToArray()) + "#" +
+                string.Join("|", c.Select(x => x.Mode + ";" + x.Risk + ";" + x.Stop + ";" + x.Target + ";" + x.UpTo + ";" + x.Rr + ";" + x.MaxQty).ToArray()) + "#" + PXStore.S("CostPerMicro", "") + PXStore.S("OptEvalDays", "") + PXStore.S("OptFundedDays", "") + PXStore.S("MaxStopPts", "") + PXStore.S("MaxTargetPts", "") + PXStore.S("DailyLossGuardPct", "");
+        }
+
+        // The simulated numbers of one plan. compute = false: only if they are known already. The careful case wins 2 trades in 100 less often and 1 payout in 5 is refused.
+        public static Sim Plan(PXFirm f, bool compute)
+        {
+            string miss; PXCell[] c = PXRisk.Cells(f.SizeK, f.Firm, out miss);
+            if (miss != null || f.MaxDrawdown <= 0) return null;
+            string k = Key(f, c); Sim s;
+            lock (done) if (done.TryGetValue(k, out s)) return s;
+            if (!compute) return null;
+            PXOptScore a = new PXOpt(f, 2.0, 0).Score(c, 20000, 70000000), b = new PXOpt(f, 2.0, -2).Score(c, 20000, 70000000);
+            s = new Sim { Pass = a.Pass, Pass2 = b.Pass, Pay = a.PayoutUsd, Pay2 = 0.8 * b.PayoutUsd, Cost = f.EvalFee + a.Pass * f.ActivationFee, Cost2 = f.EvalFee + b.Pass * f.ActivationFee };
+            lock (done) done[k] = s;
+            return s;
+        }
+
+        // Firm plans you bought evals of; before the first one, the plans of your accounts.
+        public static List<PXFirm> Plans()
+        {
+            lock (PXStore.Gate)
+            {
+                var n = PXStore.Ledger.Where(l => l.Type == "Eval fee").Select(l => l.Firm).Concat(PXBooks.Records.Where(c => c.Phase == "Eval" || c.PassedOn.Length > 0).Select(c => c.Firm)).Where(x => PXStore.FindFirm(x ?? "") != null).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (n.Count == 0) n = PXStore.Accounts.Where(a => a.Enabled && PXStore.FindFirm(a.Firm ?? "") != null).Select(a => a.Firm).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                return n.Select(PXStore.FindFirm).ToList();
+            }
+        }
+
+        // Range the true pass rate is in with 90% confidence.
+        public static void Range(int passed, int n, out double lo, out double hi)
+        {
+            if (n <= 0) { lo = 0; hi = 1; return; }
+            double z = 1.645, p = (double)passed / n, d = 1 + z * z / n, m = (p + z * z / (2 * n)) / d, w = z * Math.Sqrt(p * (1 - p) / n + z * z / (4.0 * n * n)) / d;
+            lo = Math.Max(0, m - w); hi = Math.Min(1, m + w);
+        }
+
+        public static string Verdict(int passed, int failed, double plan, double careful)
+        {
+            int n = passed + failed; double lo, hi; Range(passed, n, out lo, out hi);
+            if (n < Enough) return n == 0 ? "No finished eval yet" : "Too early: " + n + " of " + Enough + " finished evals";
+            return hi < careful ? "Below the careful plan: don't scale" : hi < plan ? "Below the plan: don't scale yet" : lo > plan ? "Better than the plan" : "Fits the plan so far";
+        }
+
+        static string Pct(double v) { return (v * 100).ToString("0", CultureInfo.InvariantCulture) + "%"; }
+        static string Usd(double v) { return "$" + v.ToString("0.00", CultureInfo.InvariantCulture); }
+
+        public static List<PXRealRow> Rows()
+        {
+            var res = new List<PXRealRow>(); int np = 0, nf = 0, nb = 0; double fees = 0, pays = 0, w = 0, p1 = 0, p2 = 0, a1 = 0, a2 = 0, c1 = 0, c2 = 0; bool all = true;
+            foreach (PXFirm f in Plans())
+            {
+                int pa, fa, bought; double fee, pay; PXBooks.Ended(f.Firm, out pa, out fa);
+                lock (PXStore.Gate)
+                {
+                    var l = PXStore.Ledger.Where(x => string.Equals(x.Firm, f.Firm, StringComparison.OrdinalIgnoreCase) && x.Type != "Data / platform fee" && x.Type != "Other cost").ToList();
+                    bought = l.Count(x => x.Type == "Eval fee"); fee = l.Sum(x => x.FeeAmount); pay = l.Sum(x => x.PayoutAmount);
+                }
+                Sim s = Plan(f, false); double g = Math.Max(bought, pa + fa); if (g == 0) g = 0.0001;   // only the mix of plans matters here
+                res.Add(Row(f.Firm, bought, pa, fa, fee, pay, s == null ? -1 : s.Pass, s == null ? 0 : s.Pass2, s == null || s.Cost <= 0 ? -1 : s.Pay / s.Cost, s == null || s.Cost2 <= 0 ? 0 : s.Pay2 / s.Cost2));
+                if (s == null && Cannot(f)) res[res.Count - 1].Says = "Cannot be simulated: check its Risk & RR rows";
+                if (s == null) all = false; else { w += g; p1 += g * s.Pass; p2 += g * s.Pass2; a1 += g * s.Pay; a2 += g * s.Pay2; c1 += g * s.Cost; c2 += g * s.Cost2; }
+                np += pa; nf += fa; nb += bought; fees += fee; pays += pay;
+            }
+            if (res.Count > 1) res.Insert(0, Row("All plans", nb, np, nf, fees, pays, all && w > 0 ? p1 / w : -1, all && w > 0 ? p2 / w : 0, all && c1 > 0 ? a1 / c1 : -1, all && c2 > 0 ? a2 / c2 : 0));
+            return res;
+        }
+
+        static PXRealRow Row(string name, int bought, int passed, int failed, double fee, double pay, double p, double p2, double b, double b2)
+        {
+            int n = passed + failed; double lo, hi; Range(passed, n, out lo, out hi);
+            return new PXRealRow
+            {
+                Plan = name, Bought = bought, Ended = n + " (" + passed + " passed)", PassYou = n == 0 ? "-" : Pct((double)passed / n) + "  (" + Pct(lo) + " to " + Pct(hi) + ")", PassPlan = p < 0 ? "..." : Pct(p), PassCareful = p < 0 ? "..." : Pct(p2),
+                BackYou = fee > 0 ? Usd(pay / fee) : "-", BackPlan = b < 0 ? "..." : Usd(b), BackCareful = b < 0 ? "..." : Usd(b2), Says = p < 0 ? "Simulating..." : Verdict(passed, failed, p, p2)
+            };
         }
     }
     #endregion
@@ -2013,16 +2837,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             double payPace = g.PayoutUsd > 0 ? pays / g.PayoutUsd : 1;
             string paceTxt = payPace + 0.0001 >= gone ? "on track" : "behind";
             PXStore.AddAction(payPace >= gone ? 3 : 2, "PLAN", "", "", "PAYOUTS: $" + pays.ToString("F0") + " of $" + g.PayoutUsd.ToString("F0") + " (" + payN + " of " + g.PayoutCount +
-                " payouts), " + (gone * 100).ToString("F0") + "% of the month gone: " + paceTxt + ". Log every payout in the Ledger tab so this stays right.");
+                " payouts), " + (gone * 100).ToString("F0") + "% of the month gone: " + paceTxt + ". Confirm payouts on the Ledger tab so this stays right.");
             // 4) fee budget
             if (g.FeeBudget > 0)
             {
                 double feePace = fees / g.FeeBudget;
                 PXStore.AddAction(feePace > gone + 0.15 ? 1 : 3, "PLAN", "", "", "FEES: $" + fees.ToString("F0") + " of $" + g.FeeBudget.ToString("F0") + " budget spent" +
-                    (feePace > gone + 0.15 ? " - spending faster than the month: slow down purchases." : ".") + " Log every eval/activation fee in the Ledger tab.");
+                    (feePace > gone + 0.15 ? " - spending faster than the month: slow down purchases." : ".") + " Confirm every fee on the Ledger tab.");
             }
             // 5) daily routine
-            PXStore.AddAction(3, "PLAN", "", "", "ROUTINE: before the open check the status light is GREEN and every account shows connected. After the close: do the HIGH items, log fees/payouts in Ledger, press Save & apply.");
+            PXStore.AddAction(3, "PLAN", "", "", "ROUTINE: before the open check the status light is GREEN and every account shows connected. After the close: do the HIGH items and confirm what waits on the Ledger tab.");
             Active = active; ActiveGoal = g.ActiveAccounts; Funded = funded; FundedGoal = g.FundedTarget;
             Pays = pays; PayGoal = g.PayoutUsd; Fees = fees; FeeBudget = g.FeeBudget; MonthGone = gone;
             LastSummary = "Goal " + g.Month + ": accounts " + active + "/" + g.ActiveAccounts + ", funded " + funded + "/" + g.FundedTarget +
@@ -2481,6 +3305,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     {
                         // a breached account that you replaced or reset: start its drawdown peak and daily history fresh
                         r.Peak = 0; DeletePeak(r); r.DayPnl.Clear(); SaveDays(r);
+                        if (a.Enabled) PXBooks.Reopened(a.Account);
                         lock (PXStore.ConsistencyTarget) { PXStore.ConsistencyTarget.Remove(a.Account); }
                         r.EvalInfo = "";
                     }
@@ -3439,6 +4264,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (gone || (eq - r.Floor < PXRisk.Spent(f) && !r.InTrade && IsFlat(ac)))
             {
                 PXStore.AddAction(2, "BUY REPLACEMENT", r.Account, a.Firm, a.SizeK + "K " + a.State + (gone ? " breached" : " used up: only $" + (eq - r.Floor).ToString("F0") + " of room left") + ". 1) Buy a replacement at the firm. 2) Connect it in NinjaTrader. 3) Accounts tab: Import, set Firm/State/StartBalance, tick Enabled. 4) Untick Enabled on this breached row.");
+                PXBooks.Failed(a);
                 HaltAccount(r, ac, "breached"); return;
             }
             double profit = eq - a.StartBalance;
@@ -4106,6 +4932,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         ObservableCollection<PXSession> sessionRows;
         ObservableCollection<PXSetting> settings;
         ObservableCollection<PXLedger> ledger;
+        ObservableCollection<PXMonthly> monthly;
+        ObservableCollection<PXStep> steps;
         ObservableCollection<string> firmNames = new ObservableCollection<string>();
         ObservableCollection<string> ruleFirms = new ObservableCollection<string> { "" };   // firm names with a blank for "any firm"
         ObservableCollection<string> accountNames = new ObservableCollection<string>();
@@ -4189,9 +5017,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 sessionRows = new ObservableCollection<PXSession>(PXStore.Sessions);
                 settings = new ObservableCollection<PXSetting>(PXStore.Settings.OrderBy(x => x.Group).ThenBy(x => x.Key));
                 ledger = new ObservableCollection<PXLedger>(PXStore.Ledger.OrderByDescending(x => x.Date));
+                monthly = new ObservableCollection<PXMonthly>(PXBooks.Monthly);
+                steps = new ObservableCollection<PXStep>(PXBooks.Steps);
             }
             RefreshNames();
-            foreach (var c in new System.Collections.Specialized.INotifyCollectionChanged[] { accounts, firms, rules, goals, sessionRows, settings, ledger })
+            foreach (var c in new System.Collections.Specialized.INotifyCollectionChanged[] { accounts, firms, rules, goals, sessionRows, settings, ledger, monthly, steps })
                 c.CollectionChanged += (s, e) => MarkDirty();
         }
 
@@ -4348,7 +5178,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             tabs.Items.Add(new TabItem { Header = "  Accounts  ", Content = BuildAccounts() });
             tabs.Items.Add(new TabItem { Header = "  Firms  ", Content = BuildFirms() });
             tabs.Items.Add(new TabItem { Header = "  Risk & RR  ", Content = BuildRules() });
-            tabs.Items.Add(new TabItem { Header = "  Ledger  ", Content = BuildLedger() });
+            tabs.Items.Add(ledgerTab = new TabItem { Header = "  Ledger  ", Content = BuildLedger() });
+            tabs.Items.Add(resultsTab = new TabItem { Header = "  Results  ", Content = BuildResults() });
             tabs.Items.Add(new TabItem { Header = "  Settings  ", Content = BuildSettings() });
             root.Children.Add(tabs);
             return root;
@@ -5348,6 +6179,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             sums.Children.Add(ledgerMonth); sums.Children.Add(ledgerAll);
             DockPanel.SetDock(sums, Dock.Top);
             dock.Children.Add(sums);
+            foreach (UIElement x in new[] { BuildExport(), BuildConfirm() }) { DockPanel.SetDock(x, Dock.Top); dock.Children.Add(x); }
 
             // entry form
             var form = new WrapPanel { Margin = new Thickness(4) };
@@ -5404,7 +6236,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 RefreshLedger();
             }, "Adds the entry and saves it.", Green));
             form.Children.Add(msg);
-            var formBox = new GroupBox { Header = "New entry", Content = form, Margin = new Thickness(4) };
+            var formBox = new Expander { Header = "Add an entry by hand", Content = form, IsExpanded = false, Margin = new Thickness(4) };
             DockPanel.SetDock(formBox, Dock.Top);
             dock.Children.Add(formBox);
 
@@ -5427,6 +6259,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             var firmBox = new Expander { Header = "By firm (all time)", Content = firmStatGrid, IsExpanded = false, Margin = new Thickness(4) };
             DockPanel.SetDock(firmBox, Dock.Bottom);
             dock.Children.Add(firmBox);
+            foreach (var x in new[] { new Expander { Header = "Monthly costs (data, platform, monthly evals)", Content = BuildMonthly() }, new Expander { Header = "Your prices per plan", Content = BuildPrices() } })
+            { x.Margin = new Thickness(4); DockPanel.SetDock(x, Dock.Bottom); dock.Children.Add(x); }
 
             // entries
             ledgerGrid = NewGrid(true);
@@ -5437,6 +6271,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             ledgerGrid.Columns.Add(TCol("Size (K)", "SizeK"));
             ledgerGrid.Columns.Add(new DataGridTextColumn { Header = "Amount $", Binding = new System.Windows.Data.Binding("Amount") { StringFormat = "N2" } });
             ledgerGrid.Columns.Add(new DataGridTextColumn { Header = "Note", Binding = new System.Windows.Data.Binding("Note"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+            ledgerGrid.Columns.Add(TCol("Entered by", "Source", "Blank = typed by you. U7 = suggested by U7 and confirmed by you.", true));
             ledgerGrid.LoadingRow += (s, e) =>
             {
                 PXLedger l = e.Row.DataContext as PXLedger;
@@ -5446,6 +6281,294 @@ namespace NinjaTrader.NinjaScript.AddOns
             };
             dock.Children.Add(Editor(ledger, () => new PXLedger(), ledgerGrid, "Green = money in (payouts, refunds) · Orange = money out (fees). Edit a cell to correct it, then Save & apply."));
             return dock;
+        }
+
+        // ---------------- Ledger: entries waiting for your tick
+        class SuggestRow { public Border Box; public PXSuggest S; }
+        readonly Dictionary<string, SuggestRow> suggestRows = new Dictionary<string, SuggestRow>();
+        StackPanel confirmList;
+        TextBlock confirmHead, confirmMsg;
+        TabItem ledgerTab, resultsTab;
+        int confirmSeen = -1;
+
+        UIElement BuildConfirm()
+        {
+            var sp = new StackPanel { Margin = new Thickness(4) };
+            confirmHead = new TextBlock { FontSize = 14, FontWeight = FontWeights.Bold, Margin = new Thickness(6, 2, 6, 2) };
+            confirmMsg = new TextBlock { Foreground = LiteGreen, Margin = new Thickness(6, 0, 6, 2), Visibility = Visibility.Collapsed, TextWrapping = TextWrapping.Wrap };
+            confirmList = new StackPanel();
+            sp.Children.Add(confirmHead); sp.Children.Add(confirmMsg);
+            sp.Children.Add(new ScrollViewer { Content = confirmList, MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            return sp;
+        }
+
+        // Rows stay while they are open, so an amount you are typing is never lost to a refresh.
+        void RefreshConfirm()
+        {
+            if (confirmList == null || confirmSeen == PXBooks.Version) return;
+            confirmSeen = PXBooks.Version;
+            List<PXSuggest> open; lock (PXStore.Gate) open = PXBooks.Open.ToList();
+            foreach (string id in suggestRows.Keys.ToList())
+                if (!open.Contains(suggestRows[id].S)) { confirmList.Children.Remove(suggestRows[id].Box); suggestRows.Remove(id); }
+            foreach (PXSuggest s in open)
+                if (!suggestRows.ContainsKey(s.Id)) { var r = new SuggestRow { S = s, Box = MakeSuggest(s) }; suggestRows[s.Id] = r; confirmList.Children.Add(r.Box); }
+            confirmHead.Text = open.Count > 0 ? "To confirm (" + open.Count + "): not counted until you press \u2713" : "To confirm: nothing now. New accounts, payouts and monthly costs show up here by themselves.";
+            confirmHead.Foreground = open.Count > 0 ? LiteOrange : Soft;
+            ledgerTab.Header = open.Count > 0 ? "  Ledger (" + open.Count + ")  " : "  Ledger  ";
+        }
+
+        void RemakeSuggest(PXSuggest s)
+        {
+            SuggestRow r;
+            if (!suggestRows.TryGetValue(s.Id, out r)) return;
+            int at = confirmList.Children.IndexOf(r.Box); confirmList.Children.Remove(r.Box);
+            r.Box = MakeSuggest(s); confirmList.Children.Insert(Math.Max(0, at), r.Box);
+        }
+
+        Border MakeSuggest(PXSuggest s)
+        {
+            bool account = s.Kind == "Eval" || s.Kind == "Funded";
+            var line = new WrapPanel(); var err = new TextBlock { Foreground = Red, FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+            Action<string> say = t => { err.Text = t; err.Visibility = Visibility.Visible; };
+            Func<string, bool, TextBlock> text = (t, bold) => new TextBlock { Text = t, Foreground = Ink, FontWeight = bold ? FontWeights.Bold : FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 4, 6, 4) };
+            line.Children.Add(text(s.Date, false));
+            line.Children.Add(text(account ? s.Account : s.Kind == "Payout" ? "Payout from " + s.Account + "  (" + s.Firm + ")" : s.Type + (string.IsNullOrEmpty(s.Firm) ? "" : "  (" + s.Firm + ")"), true));
+            if (account)
+            {
+                const string isNew = "New eval"; const string from = "Funded, from ";
+                var kinds = new List<string> { isNew };
+                foreach (string w in PXBooks.Waiting(s.Id)) kinds.Add(from + w);
+                if (s.Kind == "Funded" && !kinds.Contains(from + s.FromEval)) kinds.Add(from + s.FromEval);
+                if (kinds.Count > 1)
+                {
+                    var what = new ComboBox { ItemsSource = kinds, SelectedItem = s.Kind == "Funded" ? from + s.FromEval : isNew, Margin = new Thickness(4), MinWidth = 150, ToolTip = "A new eval you bought, or the funded account of an eval that passed" };
+                    what.SelectionChanged += (o, e) => { string v = what.SelectedItem as string; if (v == null) return; PXBooks.Change(s, null, v == isNew ? "" : v.Substring(from.Length)); Dispatcher.BeginInvoke(new Action(() => RemakeSuggest(s))); };
+                    line.Children.Add(what);
+                }
+                else line.Children.Add(text(isNew, false));
+                if (s.Kind == "Eval")
+                {
+                    var plan = new ComboBox { ItemsSource = firmNames.ToList(), SelectedItem = s.Firm, Margin = new Thickness(4), MinWidth = 190, ToolTip = "Firm plan" };
+                    plan.SelectionChanged += (o, e) => { string v = plan.SelectedItem as string; if (v == null) return; PXBooks.Change(s, v, ""); Dispatcher.BeginInvoke(new Action(() => RemakeSuggest(s))); };
+                    line.Children.Add(plan);
+                }
+                else line.Children.Add(text(s.Firm, false));
+            }
+            line.Children.Add(text(s.Kind == "Payout" ? "Your share $" : s.Kind == "Funded" ? "Activation fee $" : "You paid $", false));
+            var amount = new TextBox { Text = s.Amount > 0 || s.Kind == "Funded" ? s.Amount.ToString("0.00", CultureInfo.InvariantCulture) : "", Width = 90, Margin = new Thickness(4), Padding = new Thickness(4, 2, 4, 2), ToolTip = "Correct it if it was different" };
+            line.Children.Add(amount);
+            var keep = new CheckBox { Content = "my price from now on", Foreground = Ink, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4), ToolTip = "U7 suggests this amount for this plan the next time, too", Visibility = account ? Visibility.Visible : Visibility.Collapsed };
+            double start = s.Amount;
+            amount.TextChanged += (o, e) => { double v; if (account && Num(amount.Text, out v) && Math.Abs(v - start) > 0.004) keep.IsChecked = true; };
+            line.Children.Add(keep);
+
+            var ok = Btn("\u2713", (o, e) =>
+            {
+                double v;
+                if (!Num(amount.Text, out v)) { say("Enter the amount as a number, e.g. 73.80."); return; }
+                bool phase = s.Kind == "Funded" || s.Kind == "Payout";
+                if (phase && (PXEngine.I.HasOpenTrade(s.Account) || (s.Kind == "Funded" && PXEngine.I.HasOpenTrade(s.FromEval)))) { say("It has an open trade. Close it first."); return; }
+                string bad = PXBooks.Confirm(accounts, ledger, s, v, keep.IsChecked == true);
+                if (bad.Length > 0) { say(bad); return; }
+                if (phase) PXEngine.I.NewPhase(s.Account);
+                SaveAndApply();
+                if (phase) PXPhase.TickOff(s.Kind == "Payout" ? "REQUEST PAYOUT" : "ACTIVATE FUNDED", s.Kind == "Payout" ? s.Account : s.FromEval, s.Firm);
+                try { accountGrid.Items.Refresh(); ledgerGrid.Items.Refresh(); } catch { }
+                confirmMsg.Text = "Added: " + s.Type + " $" + v.ToString("N2") + (string.IsNullOrEmpty(s.Account) ? "" : " for " + s.Account) + "." +
+                    (s.Kind == "Eval" ? " On the Accounts tab, tick On to trade it." : s.Kind == "Funded" ? " It is set up as funded and switched on." : s.Kind == "Payout" ? " Its next payout cycle starts now." : "");
+                confirmMsg.Visibility = Visibility.Visible;
+                Refresh();
+            }, "Puts it into the ledger", Green);
+            var no = Btn("\u2715", (o, e) => { PXBooks.Dismiss(s); RefreshConfirm(); }, "Not mine, or not to be counted: removes the suggestion. You can still add an entry by hand.");
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            buttons.Children.Add(ok); buttons.Children.Add(no);
+            var left = new StackPanel(); left.Children.Add(line);
+            if (s.Kind != "Monthly" || !string.IsNullOrEmpty(s.Why)) left.Children.Add(new TextBlock { Text = s.Why, Foreground = Grey, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(4, 0, 4, 4) });
+            left.Children.Add(err);
+            var dock = new DockPanel(); DockPanel.SetDock(buttons, Dock.Right); dock.Children.Add(buttons); dock.Children.Add(left);
+            return new Border { Child = dock, Background = s.Kind == "Payout" ? RowGreen : RowYellow, CornerRadius = new CornerRadius(4), Padding = new Thickness(6, 2, 4, 2), Margin = new Thickness(4, 2, 4, 2) };
+        }
+
+        // ---------------- Ledger: export
+        UIElement BuildExport()
+        {
+            var bar = new WrapPanel { Margin = new Thickness(4, 0, 4, 0) }; string file = "";
+            string[] spans = { "This month", "Last month", "This year", "Everything", "From ... to ..." };
+            var span = new ComboBox { ItemsSource = spans, SelectedIndex = 0, Width = 130, Margin = new Thickness(4) };
+            var from = new DatePicker { SelectedDate = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1), Width = 120, Margin = new Thickness(4), Visibility = Visibility.Collapsed, ToolTip = "First day" };
+            var to = new DatePicker { SelectedDate = DateTime.Today, Width = 120, Margin = new Thickness(4), Visibility = Visibility.Collapsed, ToolTip = "Last day" };
+            span.SelectionChanged += (s, e) => from.Visibility = to.Visibility = span.SelectedIndex == 4 ? Visibility.Visible : Visibility.Collapsed;
+            var msg = new TextBlock { Margin = new Thickness(8, 9, 4, 4) };
+            var show = Btn("Open it", (s, e) => { try { System.Diagnostics.Process.Start(file); } catch (Exception ex) { msg.Text = "Windows could not open it: " + ex.Message; msg.Foreground = LiteRed; } });
+            show.Visibility = Visibility.Collapsed;
+            bar.Children.Add(new TextBlock { Text = "Export", Foreground = White, Margin = new Thickness(6, 9, 2, 4) });
+            bar.Children.Add(span); bar.Children.Add(from); bar.Children.Add(to);
+            bar.Children.Add(Btn("\u21E9  Save as Excel file", (s, e) =>
+            {
+                DateTime t = DateTime.Today, m = new DateTime(t.Year, t.Month, 1), a = m, b = m.AddMonths(1).AddDays(-1); int k = span.SelectedIndex;
+                if (k == 1) { a = m.AddMonths(-1); b = m.AddDays(-1); }
+                if (k == 2) { a = new DateTime(t.Year, 1, 1); b = new DateTime(t.Year, 12, 31); }
+                if (k == 3) { a = DateTime.MinValue; b = DateTime.MaxValue; }
+                if (k == 4) { a = from.SelectedDate ?? m; b = to.SelectedDate ?? t; if (b < a) { msg.Text = "The last day is before the first."; msg.Foreground = LiteRed; return; } }
+                string span2 = k < 2 ? a.ToString("yyyy-MM") : k == 2 ? a.ToString("yyyy") : k == 3 ? "all until " + t.ToString("yyyy-MM-dd") : a.ToString("yyyy-MM-dd") + " to " + b.ToString("yyyy-MM-dd");
+                var d = new Microsoft.Win32.SaveFileDialog { FileName = "U7 ledger " + span2 + ".xlsx", Filter = "Excel file (*.xlsx)|*.xlsx", InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) };
+                if (d.ShowDialog(this) != true) return;
+                show.Visibility = Visibility.Collapsed;
+                try
+                {
+                    if (dirty) SaveAndApply();
+                    int n = PXBooks.Export(d.FileName, a, b); file = d.FileName; show.Visibility = Visibility.Visible;
+                    DateTime x; int odd, wait; lock (PXStore.Gate) { odd = PXStore.Ledger.Count(l => !DateTime.TryParse(l.Date, out x)); wait = PXBooks.Open.Count; }
+                    msg.Text = "Saved with " + n + " entries." + (wait > 0 ? " The " + wait + " still to confirm are not in it." : "") + (odd > 0 ? " " + odd + " entries have no readable date and are left out." : "");
+                    msg.Foreground = odd > 0 ? LiteOrange : LiteGreen;
+                }
+                catch (Exception ex) { msg.Text = "Not saved: " + ex.Message + " If the file is open in Excel, close it first."; msg.Foreground = LiteRed; }
+            }, "One file with three sheets: entries, by month, by account. Opens in Excel and Google Sheets.", Blue));
+            bar.Children.Add(show); bar.Children.Add(msg);
+            return bar;
+        }
+
+        // ---------------- Ledger: your prices, monthly costs
+        TextBlock priceList;
+        UIElement BuildPrices()
+        {
+            var sp = new StackPanel(); var form = new WrapPanel();
+            var plan = new ComboBox { ItemsSource = firmNames, Width = 200, Margin = new Thickness(4) };
+            var eval = new TextBox(); var act = new TextBox(); var msg = new TextBlock { Margin = new Thickness(8, 9, 4, 4) };
+            plan.SelectionChanged += (s, e) =>
+            {
+                PXFirm f = firms.FirstOrDefault(x => x.Firm == plan.SelectedItem as string);
+                if (f != null) { eval.Text = f.EvalFee.ToString("0.00", CultureInfo.InvariantCulture); act.Text = f.ActivationFee.ToString("0.00", CultureInfo.InvariantCulture); msg.Text = ""; }
+            };
+            form.Children.Add(WithHint(plan, "Firm plan"));
+            form.Children.Add(Hinted(eval, "Eval $, after discount", 150)); form.Children.Add(Hinted(act, "Activation $", 110));
+            form.Children.Add(Btn("Save my price", (s, e) =>
+            {
+                PXFirm f = firms.FirstOrDefault(x => x.Firm == plan.SelectedItem as string); double a, b;
+                if (f == null) { msg.Text = "Pick a firm plan."; msg.Foreground = LiteRed; return; }
+                if (!Num(eval.Text, out a) || !Num(act.Text, out b) || a < 0 || b < 0) { msg.Text = "Enter both prices as numbers (0 = none)."; msg.Foreground = LiteRed; return; }
+                f.EvalFee = a; f.ActivationFee = b; f.PriceMine = true; SaveAndApply(); ShowPrices();
+                msg.Text = "Saved. U7 uses it until you change it."; msg.Foreground = LiteGreen;
+            }, "What you really pay for this plan", Green));
+            form.Children.Add(msg); sp.Children.Add(form);
+            priceList = new TextBlock { Foreground = Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(8, 0, 8, 6) };
+            sp.Children.Add(priceList); ShowPrices();
+            return sp;
+        }
+        void ShowPrices()
+        {
+            var mine = firms.Where(f => f.PriceMine).OrderBy(f => f.Firm).Select(f => f.Firm + " $" + f.EvalFee.ToString("N2") + (f.ActivationFee > 0 ? " + $" + f.ActivationFee.ToString("N2") + " activation" : "")).ToArray();
+            priceList.Text = mine.Length == 0 ? "None saved yet: U7 suggests the prices of the Firms tab." : "Yours: " + string.Join("   \u00B7   ", mine);
+        }
+
+        UIElement BuildMonthly()
+        {
+            var g = NewGrid(true); g.MaxHeight = 150;
+            g.Columns.Add(KCol("On", "On"));
+            g.Columns.Add(TCol("What", "Name", "e.g. NinjaTrader, market data"));
+            g.Columns.Add(CCol("Type", "Type", PXLedger.Types.Where(t => t != "Payout" && t != "Refund").ToArray()));
+            g.Columns.Add(CCol("Firm (blank = none)", "Firm", ruleFirms));
+            g.Columns.Add(TCol("Amount $", "Amount"));
+            g.Columns.Add(TCol("Day of the month", "Day", "31 = the last day"));
+            g.Columns.Add(TCol("Up to month", "LastMonth", "The newest month U7 has suggested. A new row starts at its next day.", true));
+            return Editor(monthly, () => new PXMonthly(), g, "On that day the cost shows up under To confirm.");
+        }
+
+        // ---------------- Results: real against plan, bankroll levels, one line per account
+        TextBlock bankText;
+        DataGrid realGrid, stepGrid, lineGrid;
+        string realSig = "", lineSig = "";
+
+        UIElement BuildResults()
+        {
+            var sp = new StackPanel { Margin = new Thickness(4) };
+            sp.Children.Add(Label("Real results against the plan", 15, true, White));
+            realGrid = NewGrid(false);
+            realGrid.Columns.Add(TCol("Firm plan", "Plan"));
+            realGrid.Columns.Add(TCol("Evals bought", "Bought"));
+            realGrid.Columns.Add(TCol("Finished", "Ended", "Evals that passed or failed. Running ones do not count yet."));
+            realGrid.Columns.Add(TCol("Pass rate: you", "PassYou", "In brackets: the range your true pass rate is in, 90% sure"));
+            realGrid.Columns.Add(TCol("Plan", "PassPlan"));
+            realGrid.Columns.Add(TCol("Careful plan", "PassCareful"));
+            realGrid.Columns.Add(TCol("Back per $1 of fees: you", "BackYou", "All payouts divided by all eval, activation and reset fees so far"));
+            realGrid.Columns.Add(TCol("Plan", "BackPlan"));
+            realGrid.Columns.Add(TCol("Careful plan", "BackCareful"));
+            realGrid.Columns.Add(new DataGridTextColumn { Header = "What it says (pass rate)", Binding = new System.Windows.Data.Binding("Says"), Width = new DataGridLength(1, DataGridLengthUnitType.Star), MinWidth = 220 });
+            realGrid.LoadingRow += (s, e) =>
+            {
+                PXRealRow r = e.Row.DataContext as PXRealRow; if (r == null) return;
+                e.Row.Foreground = Ink; e.Row.Background = r.Says.StartsWith("Below the careful") ? RowRed : r.Says.StartsWith("Below") ? RowOrange : r.Says.StartsWith("Fits") || r.Says.StartsWith("Better") ? RowGreen : RowGrey;
+            };
+            sp.Children.Add(realGrid);
+            sp.Children.Add(Label("Plan = simulated with your prices and Risk & RR rows, entries as good as a coin flip. Careful plan = entries win 2 trades in 100 less often and 1 payout in 5 is refused. " +
+                "Money back starts low, because payouts come weeks after the fees. Sim accounts are left out.", 12, false, Soft));
+
+            sp.Children.Add(Label("Bankroll needed for each level", 15, true, White));
+            var form = new WrapPanel(); var start = new TextBox { Text = PXStore.D("BankrollStart", 5000).ToString("0.##", CultureInfo.InvariantCulture) };
+            form.Children.Add(new TextBlock { Text = "Money set aside at the start $", Foreground = White, Margin = new Thickness(6, 9, 2, 4) });
+            form.Children.Add(Hinted(start, "e.g. 5000", 90));
+            bankText = new TextBlock { FontSize = 14, FontWeight = FontWeights.Bold, Foreground = White, Margin = new Thickness(12, 8, 4, 4) };
+            form.Children.Add(Btn("Save", (s, e) =>
+            {
+                double v;
+                if (!Num(start.Text, out v)) { start.BorderBrush = Red; return; }
+                start.ClearValue(Control.BorderBrushProperty);
+                SetSetting("BankrollStart", v.ToString("0.##", CultureInfo.InvariantCulture)); RefreshResults(true);
+            }, "Change it when you add money or take some out. U7 adds payouts and takes off fees by itself.", Green));
+            form.Children.Add(bankText); sp.Children.Add(form);
+            stepGrid = NewGrid(true);
+            stepGrid.Columns.Add(TCol("Level", "Level"));
+            stepGrid.Columns.Add(new DataGridTextColumn { Header = Head("Bankroll needed $ (yours to change)", "Type your own amount, then Save & apply"), Binding = new System.Windows.Data.Binding("Needed") { StringFormat = "N0" }, FontWeight = FontWeights.Bold });
+            stepGrid.Columns.Add(new DataGridTextColumn { Header = Head("Suggested for 5% ruin $", "From the simulation of 2026-12-29, careful case"), Binding = new System.Windows.Data.Binding("Ruin5") { StringFormat = "N0" }, IsReadOnly = true });
+            stepGrid.Columns.Add(new DataGridTextColumn { Header = Head("Suggested for 1% ruin $", "From the simulation of 2026-12-29, careful case"), Binding = new System.Windows.Data.Binding("Ruin1") { StringFormat = "N0" }, IsReadOnly = true });
+            stepGrid.Columns.Add(new DataGridTextColumn { Header = "Now", Binding = new System.Windows.Data.Binding("Now") { Mode = System.Windows.Data.BindingMode.OneWay }, IsReadOnly = true, Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+            stepGrid.LoadingRow += (s, e) => { PXStep x = e.Row.DataContext as PXStep; if (x == null) return; e.Row.Foreground = Ink; e.Row.Background = x.Now.StartsWith("$") || x.Now.Length == 0 ? RowGrey : RowGreen; };
+            Func<bool, RoutedEventHandler> back = five => (s, e) =>
+            {
+                try { stepGrid.CommitEdit(DataGridEditingUnit.Row, true); } catch { }
+                foreach (PXStep x in steps) { double v = five ? x.Ruin5 : x.Ruin1; if (v > 0) x.Needed = v; }
+                SaveAndApply();
+            };
+            sp.Children.Add(Editor(steps, () => new PXStep(), stepGrid, "", Btn("Use the 5% amounts", back(true)), Btn("Use the 1% amounts", back(false))));
+
+            sp.Children.Add(Label("One line per eval", 15, true, White));
+            var top = new WrapPanel();
+            Func<bool, RoutedEventHandler> mark = failed => (s, e) => { PXLine l = lineGrid.SelectedItem as PXLine; if (l != null && l.Account != "(no account)") { PXBooks.Mark(l, failed); RefreshResults(true); } };
+            top.Children.Add(Btn("Mark as failed", mark(true), "If the firm closed it and U7 did not see it. Select the line first."));
+            top.Children.Add(Btn("Mark as running", mark(false), "If U7 counts it as failed by mistake. Select the line first."));
+            sp.Children.Add(top);
+            lineGrid = NewGrid(false); lineGrid.MaxHeight = 420; lineGrid.SelectionMode = DataGridSelectionMode.Single;
+            lineGrid.Columns.Add(TCol("Account", "Account")); lineGrid.Columns.Add(TCol("Funded account", "Funded", "If the firm gave it a new name")); lineGrid.Columns.Add(TCol("Firm plan", "Firm"));
+            lineGrid.Columns.Add(TCol("Bought", "Bought")); lineGrid.Columns.Add(TCol("Result", "Result")); lineGrid.Columns.Add(TCol("Closed", "Closed"));
+            foreach (string[] c in new[] { new[] { "Cost $", "Fees" }, new[] { "Payouts $", "Payouts" }, new[] { "Profit $", "Net" } })
+                lineGrid.Columns.Add(new DataGridTextColumn { Header = c[0], Binding = new System.Windows.Data.Binding(c[1]) { StringFormat = "N2", Mode = System.Windows.Data.BindingMode.OneWay } });
+            lineGrid.LoadingRow += (s, e) => { PXLine l = e.Row.DataContext as PXLine; if (l == null) return; e.Row.Foreground = Ink; e.Row.Background = l.Net > 0 ? RowGreen : l.Closed.Length > 0 ? RowRed : RowGrey; };
+            sp.Children.Add(lineGrid);
+            var sv = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            // the tables inside would swallow the mouse wheel
+            sv.PreviewMouseWheel += (s, e) => { if (lineGrid.IsMouseOver) return; sv.ScrollToVerticalOffset(sv.VerticalOffset - e.Delta); e.Handled = true; };
+            sv.IsVisibleChanged += (s, e) => { if (sv.IsVisible) RefreshResults(true); };
+            return sv;
+        }
+
+        // Tables are only filled again when something in them changed, so your selection stays.
+        void RefreshResults(bool now)
+        {
+            if (realGrid == null || (!now && !resultsTab.IsSelected)) return;
+            PXReal.Simulate();
+            List<PXRealRow> real = PXReal.Rows();
+            string sig = string.Join("\n", real.Select(r => r.Plan + r.Bought + r.Ended + r.PassPlan + r.PassCareful + r.BackYou + r.BackPlan + r.BackCareful + r.Says).ToArray());
+            if (sig != realSig) { realSig = sig; realGrid.ItemsSource = real; }
+            List<PXLine> lines = PXBooks.Lines(DateTime.MinValue, DateTime.MaxValue);
+            sig = string.Join("\n", lines.Select(l => l.Account + l.Funded + l.Firm + l.Result + l.Closed + l.Fees + "/" + l.Payouts).ToArray());
+            if (sig != lineSig) { lineSig = sig; lineGrid.ItemsSource = lines; }
+            string bank = "Bankroll now: $" + PXBooks.Bankroll().ToString("N0") + "  (start + payouts - all costs in the ledger)";
+            if (now || bank != bankText.Text)
+            {
+                bankText.Text = bank;
+                var v = stepGrid.Items as System.ComponentModel.IEditableCollectionView;
+                if (v == null || (!v.IsEditingItem && !v.IsAddingNew)) stepGrid.Items.Refresh();
+            }
         }
 
         static FrameworkElement WithHint(ComboBox cb, string hint)
@@ -5654,6 +6777,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXStore.Sessions = sessionRows.ToList();
                 PXStore.Settings = settings.Where(x => !string.IsNullOrWhiteSpace(x.Key)).ToList();
                 PXStore.Ledger = ledger.ToList();
+                PXBooks.Monthly = monthly.ToList();
+                PXBooks.Steps = steps.ToList();
             }
             PXStore.SaveAll();
             RefreshNames();
@@ -5663,6 +6788,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             saveState.Text = "✓  Saved " + DateTime.Now.ToString("HH:mm:ss") + (PXEngine.I.Running ? " and applied to the running engine" : "");
             saveState.Foreground = Green;
             RefreshLedger();
+            RefreshConfirm();
+            RefreshResults(true);
             RefreshSettingsView();
             RefreshFirmView();
             RefreshRuleView();
@@ -5742,7 +6869,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 RefreshLedger();
             }
             catch { }
+            try { PXBooks.Tick(); RefreshConfirm(); RefreshResults(false); }
+            catch (Exception ex) { if (bookError != ex.Message) { bookError = ex.Message; PXStore.Log("ledger", "ERROR " + ex); } }
         }
+        string bookError = "";
 
         public void Restore(XDocument document, XElement element) { }
         public void Save(XDocument document, XElement element) { }
