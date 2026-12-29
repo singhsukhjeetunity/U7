@@ -1,4 +1,4 @@
-# U7 (v20)
+# U7 (v21)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -32,7 +32,7 @@ Only one copy of U7 can be in that folder.
 - **Small view** shows only the signal, the next trade and the two buttons, on top of your other windows. Close it to go back.
 
 U7 opens nothing by itself, but it still **closes** trades: at the daily close time (15:55 ET), before an early close, when
-an eval reaches its target, at 80% of a daily loss limit, at a breach, when a stop is missing, and on KILL.
+an eval reaches its target, at 95% of a daily loss limit, at a breach, when a stop is missing, and on KILL.
 
 ## Firms
 The Firms tab holds only firms that connect to NinjaTrader. **Trading** column:
@@ -50,28 +50,44 @@ Not enforced by U7: news bans (funded MFFU Rapid, Rapid EOD and Pro; TPT PRO aro
 FTMO Growth's funded soft daily loss limit, new-profit and 7-day payout rules. Left out: Topstep and Alpha Futures (not on
 NinjaTrader), E8 (bans semi-automated tools), Earn2Trade, Funded Futures Network, Tradeify Growth (no longer sold).
 
-Newer columns: caps by payout number, payouts per account, minimum cycle profit, eval floor lock.
+Newer columns: all-in plan, % counts all profit, caps by payout number, payouts per account, minimum cycle profit, eval floor lock.
 
-## Risk & RR by stage
-Every account is in one stage, and that stage's row decides risk, stop and RR. A row for the account's firm plan wins
-over a row for any firm; then the nearest size counts.
-- EVAL_START, EVAL_NEAR_TARGET, EVAL_LOW_BUFFER
-- FUNDED_BUILDING, FUNDED_NEAR_PAYOUT, FUNDED_AFTER_PAYOUT1, FUNDED_AFTER_PAYOUT2, FUNDED_LOW_BUFFER
-- LOW_BUFFER (room to the floor below 35% of the max drawdown) wins over the others.
-- Caps on top: half the room to the floor, half the daily loss room, the firm's contract limits.
-- An eval that has its target but still needs trading days trades 1 contract.
+## Risk & RR by stage: the all-in plan
+Every firm plan has four rows, filled in with the best numbers found for it. Dollars are after costs ($2.24 per MNQ, setting
+CostPerMicro). A row for the account's firm plan wins over a row for any firm.
+
+| Stage | When | Risk |
+|---|---|---|
+| EVAL | every eval trade | everything above the drawdown floor |
+| FUNDED_BUILD | new funded account, until the first payout is in reach | everything above the floor |
+| FUNDED_WIN_DAYS | winning days still missing for a payout | small, fixed dollars |
+| FUNDED_REBUILD | after a payout, back up again | everything above the floor |
+
+- *One win makes $*: the target of one trade. The last win is cut to what is still missing. *Build up to $ profit*: stop building
+  there. Example Lucid Flex 25K: risk $1,000 to make $625, twice; then $1,000 to make $1,500; then $330 to make $110 until there
+  are 5 winning days; after a payout, back up to $2,000.
+- U7 works out contracts, stop and target from the dollars, for a stop of about 50 points. Fewer contracts allowed = wider stop
+  (up to MaxStopPts 100). Targets end at MaxTargetPts 150; a bigger one takes a second win.
+- Always kept: the firm's contract limit, never more than 4 x the target at risk, and at most 90% of a daily loss limit.
+- An account with less than 3% of its drawdown left is taken out of line, with a to-do to replace it.
+- Meant for **one trade per account a day** (Max trades / day = 1 on the Accounts tab).
+- **Lucid rows are the version without the daily loss limit, and Flex with the 50% consistency add-on.** If you buy another version,
+  change those two cells on the Firms tab, save, and run the optimizer for it.
+- The *All-in plan* column on the Firms tab says what each firm's rules say about this style. FundedNext, FTMO and Apex ban it,
+  MFFU, Tradeify and TradeDay may refuse payouts, ask BluSky first, TPT was not checked. U7 warns while an account there is on
+  (sim accounts excepted).
 
 ### Optimizer
-Pick a firm plan, type your edge and trades a day, press **Find the best risk and RR** (about 15 seconds). It simulates
-thousands of accounts under that plan's rules, with U7's own sizing, and suggests risk and RR for all eight stages.
-**Use these** saves them as rows for that plan.
-- *Your edge (R)*: average result per trade after costs, in units of risk. 0.10 = risking $100 makes $10 on average.
-  This number is yours. The optimizer assumes it is the same at every RR, and cannot tell you whether you have an edge.
-  Your real average is under Health checks once you have trades.
-- *Aim*: most dollars per eval bought, or most dollars per trade (when good signals are what you run out of).
-- It keeps each row's stop distance. Change the stop in the table first if you want another one.
-- It counts a payout as soon as the rules allow one, as the to-do does. It leaves out slippage and news rules.
-- Big suggested risk on evals is normal: an eval costs a fee, not the drawdown. Check it against the firm's own rules.
+Pick a firm plan, or *All plans my accounts use*, and press **Find the best risk and RR** (a few seconds per plan). It plays thousands
+of accounts under that firm's rules with U7's own sizing. **Use these** saves the rows.
+- *Aim*: **Small bankroll** holds the first funded target at 1.5 x the risk, so payouts come more often. This is how the built-in rows
+  were found. **Most $ per eval** and **Most $ per account slot a day** push further: fewer payouts, bigger ones.
+- *Win rate vs coin flip*: 0 = no edge. Try -2 to see what poor entries do.
+- It counts at most 5 payouts per account, and leaves out refused payouts, news rules, trades still open at the close and early moves to
+  a live account. So real results will be lower.
+- The rows for Lucid Flex 25K and 50K, Lucid Pro 25K and 50K and BluSky Orbit 50K are those of the "All-in plan" Google Sheet.
+
+The first start of v21 replaces the old risk table. The old one is kept as `RiskRules-before-v21.csv`.
 
 ## Day to day
 - **Banner:** green = ready, orange = warnings or no trade possible now, red = problem, grey = stopped.
