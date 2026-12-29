@@ -24,6 +24,8 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v24 (real commission): U7 reads the commission of every fill and sizes targets with it, so rounding or a wrong guess never costs an extra
+// trade. If the last eval win must match the first one, the target is split over two prices a tick apart. "Done for today" instead of "paused".
 // v23 (losses end the account): when a trade risks everything above the drawdown floor, its stop sits on the first tick past the floor, costs
 // not counted, so one full loss breaches the account instead of leaving a few dollars. Targets use the account's real commission once known.
 // v22 (automatic ledger): U7 suggests ledger entries for evals bought, evals passed and funded, payouts and monthly costs; you
@@ -235,6 +237,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         public double Rr { get; set; }
         public double Entry { get; set; }
         public string Strategy { get; set; }
+        public double Cost { get; set; }             // commission and fees of one contract for the whole trade, as charged (-1 = not known)
+        public PXTrade() { Cost = -1; }
     }
 
     public class PXDash
@@ -979,7 +983,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "OneReversionPerSession", new[] { "6 Automatic signals", "FairValue: only one reversion per session." } },
             { "EvalConsistencyGuard", new[] { "4 Safety", "Evals with a consistency rule: no new entries for the day once today's profit nears the biggest day the rule allows." } },
             { "EvalDayCapPct", new[] { "4 Safety", "How close to that biggest allowed day to stop (0.9 = 90%)." } },
-            { "CostPerMicro", new[] { "3 Risk stages", "Commission and slippage of one MNQ for a whole trade, in dollars. Risk and target in dollars are after this cost." } },
+            { "CostPerMicro", new[] { "3 Risk stages", "First guess of commission and slippage of one MNQ for a whole trade, in dollars. Once U7 has seen what an account is really charged, it uses that for the targets." } },
             { "MaxStopPts", new[] { "3 Risk stages", "Widest stop in points. When the firm allows few contracts, U7 widens the stop to use the whole risk, up to this." } },
             { "MaxTargetPts", new[] { "3 Risk stages", "Farthest target in points. A bigger dollar target then takes more than one win." } },
             { "MaxTotalContracts", new[] { "4 Safety", "Cap on open contracts across all accounts (0 = off)." } },
@@ -2073,7 +2077,8 @@ namespace NinjaTrader.NinjaScript.AddOns
     {
         public string Stage = "", Why = "", Rule = "", Note = "";
         public int Qty;
-        public double RiskUsd, WinUsd, StopPts, TgtPts, Rr, Buffer, PointValue;   // RiskUsd, WinUsd and Rr are after costs
+        public double RiskUsd, WinUsd, StopPts, TgtPts, Rr, Buffer, PointValue, Aim, Cost;   // Aim = the win wanted, before rounding to ticks; Cost = cost of one contract used for it. RiskUsd, WinUsd and Rr are after costs
+        public bool Exact;                                                       // the win must not be bigger than the best day either
         public bool Full;                                                        // a loss ends the account: the stop is past the drawdown floor
         public bool Ok { get { return Qty > 0; } }
         public string Short()
@@ -2092,7 +2097,7 @@ namespace NinjaTrader.NinjaScript.AddOns
     // The situation of one account. Need = eval profit required in total, consistency rule included. Goal > 0 = your own payout threshold.
     public struct PXSit { public bool Funded; public double Eq, Floor, DayStart, Start, Best, Need, Goal; public int Wins, Payouts; }
 
-    public struct PXSize { public int Stage, Qty, Limit; public double Stop, Tgt, Risk, Win, Left; public bool Full; }   // Limit: 0 none, 1 size limit, 2 widest stop, 3 daily loss limit, 4 room used up, 5 waiting for days, 6 farthest target
+    public struct PXSize { public int Stage, Qty, Limit; public double Stop, Tgt, Risk, Win, Left, Aim; public bool Full, Exact; }   // Limit: 0 none, 1 size limit, 2 widest stop, 3 daily loss limit, 4 room used up, 5 waiting for days, 6 farthest target
 
     // Picks the stage and sizes the trade. The engine and the optimizer both use this one class, so they cannot disagree.
     public class PXSizer
@@ -2174,6 +2179,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (left < win * 1.1) win = left;                           // no crumbs left for one more trade
                     win = Math.Max(win, Math.Max(20, s.Funded && F.WinDayMin > 0 ? F.WinDayMin + 10 : 0));
                 }
+                // a repeat of the best day must match it to the dollar: with a 50% consistency rule two equal days are enough, two almost equal ones are not
+                if (o.Stage != 2 && s.Best > 0 && (s.Funded ? F.ConsistencyPct : F.EvalConsistencyPct) > 0 && Math.Abs(win - s.Best) < 0.03 * s.Best && left >= s.Best - 0.01) { win = s.Best; o.Exact = true; }
                 if (win <= 0) win = 0.1 * F.MaxDrawdown;
                 if (c.Mode == 0) risk = Math.Min(risk, 4 * win);              // never more than 4 x the target, so targets stay far enough away to trade
             }
@@ -2196,7 +2203,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (stop > MaxStop && !o.Full) { stop = MaxStop; o.Limit = 2; }
             if (stop < MinStop) return o;
             double tgt = Math.Ceiling(((win / q + WinCost) / Pv - 0.002) / Tick) * Tick;   // 0.002: the real commission is known to the cent only
-            if (tgt > MaxTgt) { tgt = MaxTgt; o.Limit = 6; }
+            o.Aim = win; o.Exact |= o.Stage != 2 && win == left && s.Best > 0 && (s.Funded ? F.ConsistencyPct : F.EvalConsistencyPct) > 0;
+            if (tgt > MaxTgt && win > 1.05 * q * (MaxTgt * Pv - 1.5 * Cost)) { tgt = MaxTgt; o.Limit = 6;   // a target only a little too far away stays: a few dollars short would take another trade
+                o.Exact = false; o.Aim = q * (tgt * Pv - WinCost); }
             o.Qty = q; o.Stop = stop; o.Tgt = Math.Max(tgt, 1); o.Risk = q * (stop * Pv + Cost); if (o.Full) o.Risk = Math.Min(o.Risk, room); o.Win = q * (o.Tgt * Pv - WinCost);
             return o;
         }
@@ -2399,22 +2408,49 @@ namespace NinjaTrader.NinjaScript.AddOns
         public static void SetCycle(string account, int wins, double best) { lock (cycles) cycles[account ?? ""] = new PXCycle { Wins = wins, Best = best }; }
         static PXCycle Cycle(string account) { PXCycle c; lock (cycles) return cycles.TryGetValue(account ?? "", out c) ? c : new PXCycle(); }
 
-        // What one contract really costs on this account, from its last wins at the target (a limit order, so without slippage). -1 = no win yet.
-        // Wins sized with a guess end a few dollars off, and under a 50% consistency rule that already takes another trade.
-        public static double RealCost(string account, double pv)
+        // What one contract really costs on this account for a whole trade: as charged on its last trade, else seen in its last wins at the
+        // target (trades of older versions), else the most charged lately on your other accounts at the same company. -1 = not known yet.
+        public static double RealCost(string account, string firm, double pv)
         {
-            double most = -1, guess = Math.Max(0, PXStore.D("CostPerMicro", 2.24)); int seen = 0;
+            double most = -1, other = -1, guess = Math.Max(0, PXStore.D("CostPerMicro", 2.24)); int seen = 0, seenOther = 0; bool sim = PXBooks.IsSim(account);
+            PXFirm f = PXStore.FindFirm(firm);
             lock (PXStore.Gate)
-                for (int i = PXStore.Trades.Count - 1; i >= 0 && seen < 5; i--)
+                for (int i = PXStore.Trades.Count - 1; i >= 0; i--)
                 {
                     PXTrade t = PXStore.Trades[i];
-                    if (t.Pnl <= 0 || t.Qty <= 0 || t.TgtPts <= 0 || !string.Equals(t.Account, account, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(t.Account, account, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (t.Cost < 0 || seenOther >= 10 || f == null || PXBooks.IsSim(t.Account) != sim) continue;
+                        PXFirm g = PXStore.FindFirm(t.Firm);
+                        if (g != null && g.Company == f.Company) { seenOther++; other = Math.Max(other, t.Cost); }
+                        continue;
+                    }
+                    if (t.Cost >= 0) return seen > 0 ? Math.Max(most, t.Cost) : t.Cost;
+                    if (seen >= 5 || t.Pnl <= 0 || t.Qty <= 0 || t.TgtPts <= 0) continue;
                     double c = t.TgtPts * pv - t.Pnl / t.Qty;
                     if (c < -0.01 || c > Math.Max(4, 2 * guess)) continue;   // closed by hand, or filled better than the target
                     seen++; most = Math.Max(most, Math.Max(0, c));
                 }
-            return most;
+            return most >= 0 ? most : other;
         }
+
+        // Target prices that bring in the wanted dollars after costs, from the real average fill (which can lie between two ticks).
+        // exact = not a tick more than needed: some contracts then get their target one tick further (px2, q2) than the others (px1, q1).
+        public static void Targets(int dir, double fill, int qty, double pv, double aim, double cost, bool exact, out double px1, out int q1, out double px2, out int q2)
+        {
+            const double T = PXSizer.Tick;
+            double sum = qty * fill / T + dir * (aim + qty * cost) / (pv * T);           // all target prices added up, in ticks
+            sum = dir > 0 ? Math.Ceiling(sum - 0.02) : Math.Floor(sum + 0.02);           // 0.02 = one cent: balances are kept in cents
+            double low = Math.Floor(sum / qty + 1e-9); int more = (int)Math.Round(sum - low * qty);
+            px1 = low * T; q1 = qty; px2 = 0; q2 = 0;
+            if (more <= 0) return;
+            if (exact) { q1 = qty - more; px2 = px1 + T; q2 = more; }
+            else if (dir > 0) px1 += T;
+        }
+
+        // The share of the profit one day may make up when an eval is judged. Lucid adds a cushion to Flex with the 50% add-on: 52% in every
+        // example on its page "LucidFlex Consistency Percentage" (read 2026-12-29). U7 still aims for 50%.
+        public static double PassPct(PXFirm f) { return f.Company == "Lucid" && f.Plan == "Flex" && f.EvalConsistencyPct == 50 ? 52 : f.EvalConsistencyPct; }
 
         static bool IsFunded(PXAccount a) { return "Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase); }
 
@@ -2477,7 +2513,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             string miss; PXCell[] cells = Cells(a.SizeK, a.Firm, out miss);
             if (miss != null) { p.Stage = miss; p.Note = "no Risk & RR row for " + miss; return p; }
             var z = new PXSizer(f, InitialBalance(a), pv);
-            double real = RealCost(a.Account, pv); if (real >= 0) z.WinCost = real;
+            double real = RealCost(a.Account, a.Firm, pv); if (real >= 0) z.WinCost = real;
             PXSit s = Sit(a, f, eq, floor, dayStart);
             int forced = Array.IndexOf(Stages, NewStage(a.ForceStage));
             PXSize o = z.Size(cells, ref s, forced);
@@ -2499,7 +2535,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 case 6: p.Note = "target held at MaxTargetPts, so it takes more than one win"; break;
             }
             if (o.Qty < 1) { if (p.Note.Length == 0) p.Note = "too little room for one contract"; return p; }
-            p.Qty = o.Qty; p.StopPts = o.Stop; p.TgtPts = o.Tgt; p.RiskUsd = o.Risk; p.WinUsd = o.Win; p.Full = o.Full; p.Rr = Math.Round(o.Win / o.Risk, 2);
+            p.Qty = o.Qty; p.StopPts = o.Stop; p.TgtPts = o.Tgt; p.RiskUsd = o.Risk; p.WinUsd = o.Win; p.Full = o.Full; p.Exact = o.Exact; p.Aim = o.Aim; p.Cost = z.WinCost; p.Rr = Math.Round(o.Win / o.Risk, 2);
             return p;
         }
 
@@ -3096,6 +3132,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string Account;
         public double Peak, DayStart, Equity, Floor, RealizedAtEntry, EntryPrice, PlannedRisk, ExpR;
         public bool DayStartSet, Halted, HaltedToday, InTrade, ExitsPlaced, Offline;
+        public string DayNote = "";                              // why no more trades today
+        public double Aim, WinCost, Fees, Flow; public bool Exact; public int AimQty, InQty, OutQty;   // the win wanted; commission, cash flow in points and contracts of the open trade's fills
+        public readonly HashSet<string> Fills = new HashSet<string>();
+        public void NewFills() { Aim = 0; AimQty = 0; WinCost = 0; Exact = false; Fees = 0; Flow = 0; InQty = 0; OutQty = 0; Fills.Clear(); }
         public int FlatChecks;          // v13.5: Tick checks in a row that saw the account flat while U7 thought it was in a trade
         public int TradesToday, Dir, Qty;
         public string SessionName = "";
@@ -3540,7 +3580,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             foreach (PXRuntime r in rt.Values)
             {
                 r.TradesToday = 0; r.TradesBySession.Clear();
-                r.DayStartSet = false; r.HaltedToday = false;
+                r.DayStartSet = false; r.HaltedToday = false; r.DayNote = "";
             }
         }
 
@@ -3751,8 +3791,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXAccount a = AccountRow(r.Account);
                 if (a == null || !a.Enabled) continue;
                 Account ac;
-                string no = r.Halted ? "halted" : r.Offline || !accts.TryGetValue(r.Account, out ac) ? "offline" : r.HaltedToday ? "paused for today"
-                    : r.InTrade || !IsFlat(ac) ? "in a trade" : a.MaxTradesPerDay > 0 && r.TradesToday >= a.MaxTradesPerDay ? "at their max trades for today" : r.Equity <= 0 ? "without a balance yet" : null;
+                string no = r.Halted ? "halted" : r.Offline || !accts.TryGetValue(r.Account, out ac) ? "offline" : r.HaltedToday && !r.InTrade ? "done for today"
+                    : r.InTrade || !IsFlat(ac) ? "in a trade" : a.MaxTradesPerDay > 0 && r.TradesToday >= a.MaxTradesPerDay ? "done for today" : r.Equity <= 0 ? "without a balance yet" : null;
                 if (no == null) elig.Add(new KeyValuePair<PXRuntime, PXAccount>(r, a));
                 else if (why != null) { int n; why.TryGetValue(no, out n); why[no] = n + 1; }
             }
@@ -3995,6 +4035,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             r.Dir = sig; r.Qty = qty; r.StopPts = plan.StopPts; r.TgtPts = plan.TgtPts; r.Rr = plan.Rr; r.Stage = plan.Stage;
             r.StratName = s == testSess ? "Placeholder" : ByClick(s) ? "Manual" : "FairValue";
             r.PlannedRisk = plan.RiskUsd * qty / plan.Qty;
+            r.NewFills(); r.Aim = plan.Aim * qty / plan.Qty; r.AimQty = qty; r.WinCost = plan.Cost; r.Exact = plan.Exact && qty == plan.Qty;
             r.ExpR = winP * plan.Rr - (1 - winP);
             r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
             r.ExitsPlaced = false; r.InTrade = true; r.EntryTime = DateTime.Now; r.SessionName = s.Name;
@@ -4035,14 +4076,35 @@ namespace NinjaTrader.NinjaScript.AddOns
                     PXRuntime r;
                     if (!rt.TryGetValue(ac.Name, out r)) return;
                     Order o = e.Execution.Order;
+                    CountFill(r, e.Execution);
                     // NinjaTrader can report the execution before the order shows Filled, so also check the filled quantity
                     if (o.Name == "PB-entry" && !r.ExitsPlaced && (o.OrderState == OrderState.Filled || (o.Quantity > 0 && o.Filled >= o.Quantity)))
                         PlaceExits(ac, r, o.AverageFillPrice, o.Filled);
-                    else if ((o.Name == "PB-stop" || o.Name == "PB-tgt") && o.OrderState == OrderState.Filled)
-                        CloseTrade(ac, r);
+                    else if ((o.Name == "PB-stop" || o.Name == "PB-tgt") && o.OrderState == OrderState.Filled && (o.Quantity >= r.Qty || r.OutQty >= r.Qty || IsFlat(ac)))
+                        CloseTrade(ac, r);   // with a split target only once both parts are out
                 }
             }
             catch (Exception ex) { PXStore.Log("engine", "OnExec error " + ex.Message); }
+        }
+
+        // Adds up what the fills of the open trade cost: NinjaTrader gives the commission with every execution.
+        void CountFill(PXRuntime r, Execution x)
+        {
+            if (!r.InTrade || x.Quantity <= 0 || !Ours(x.Order.Instrument)) return;
+            if (!string.IsNullOrEmpty(x.ExecutionId) && !r.Fills.Add(x.ExecutionId)) return;   // the same fill reported again
+            bool buy = x.Order.OrderAction == OrderAction.Buy || x.Order.OrderAction == OrderAction.BuyToCover;
+            r.Fees += Math.Abs(x.Commission); r.Flow += (buy ? -1 : 1) * x.Price * x.Quantity;
+            if (buy == (r.Dir > 0)) r.InQty += x.Quantity; else r.OutQty += x.Quantity;
+        }
+
+        // Cost of one contract for the finished trade. The account's own result decides (it includes fees that are not on the fills);
+        // the commission on the fills is used when that result is not up to date yet.
+        double CostOf(PXRuntime r, double pnl)
+        {
+            if (r.Qty <= 0 || r.InQty != r.Qty || r.OutQty != r.Qty) return -1;
+            double fills = r.Fees / r.Qty, book = (r.Flow * inst.MasterInstrument.PointValue - pnl) / r.Qty;
+            bool ok = pnl != 0 && book > -0.01 && book <= 6 && (r.Fees <= 0 || Math.Abs(book - fills) <= 1);
+            return Math.Round(Math.Max(0, ok ? book : fills), 4);
         }
 
         // Order rejections: an entry that is rejected frees the account at once; a rejected stop or target means the
@@ -4083,8 +4145,17 @@ namespace NinjaTrader.NinjaScript.AddOns
         void PlaceExits(Account ac, PXRuntime r, double fill, int qty)
         {
             r.EntryPrice = fill; r.ExitsPlaced = true;
-            double stopPx = inst.MasterInstrument.RoundToTickSize(r.Dir > 0 ? fill - r.StopPts : fill + r.StopPts);
-            double tgtPx = inst.MasterInstrument.RoundToTickSize(r.Dir > 0 ? fill + r.TgtPts : fill - r.TgtPts);
+            // The average fill can lie between two ticks. Round away from the entry: a stop rounded towards it could leave a few dollars.
+            double stopPx = inst.MasterInstrument.RoundToTickSize(r.Dir > 0 ? Math.Floor((fill - r.StopPts) * 4 + 1e-4) / 4 : Math.Ceiling((fill + r.StopPts) * 4 - 1e-4) / 4);
+            double tgtPx = inst.MasterInstrument.RoundToTickSize(r.Dir > 0 ? Math.Ceiling((fill + r.TgtPts) * 4 - 1e-4) / 4 : Math.Floor((fill - r.TgtPts) * 4 + 1e-4) / 4), tgtPx2 = 0; int q2 = 0;
+            if (r.Aim > 0 && r.AimQty > 0)
+            {
+                // the entry just showed its commission (a sim is charged exactly that, also when it is nothing); leaving costs the same again
+                double pv = inst.MasterInstrument.PointValue, cost = r.InQty == qty && (r.Fees > 0 || PXBooks.IsSim(r.Account)) ? 2 * r.Fees / qty : r.WinCost, p1, p2; int q1;
+                PXRisk.Targets(r.Dir, fill, qty, pv, r.Aim * qty / r.AimQty, cost, r.Exact && qty == r.AimQty, out p1, out q1, out p2, out q2);
+                tgtPx = inst.MasterInstrument.RoundToTickSize(p1); if (q2 > 0) tgtPx2 = inst.MasterInstrument.RoundToTickSize(p2);
+                r.TgtPts = Math.Abs((tgtPx * q1 + tgtPx2 * q2) / qty - fill);
+            }
             OrderAction act = r.Dir > 0 ? OrderAction.Sell : OrderAction.BuyToCover;
             // If price is already past the stop or the target (possible when a position is taken over late), a stop or
             // limit there would be rejected by NinjaTrader (and its OCO partner cancelled). Close the trade at market instead.
@@ -4103,11 +4174,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             string oco = Guid.NewGuid().ToString();
             try
             {
-                Order s = ac.CreateOrder(inst, act, OrderType.StopMarket, OrderEntry.Manual, TimeInForce.Gtc, qty, 0, stopPx, oco, "PB-stop", Core.Globals.MaxDate, null);
-                Order t = ac.CreateOrder(inst, act, OrderType.Limit, OrderEntry.Manual, TimeInForce.Gtc, qty, tgtPx, 0, oco, "PB-tgt", Core.Globals.MaxDate, null);
-                ac.Submit(new[] { s, t });
+                var send = new List<Order>();
+                for (int k = 0; k < (q2 > 0 ? 2 : 1); k++)   // a split target gives each part its own stop
+                {
+                    int n = q2 <= 0 ? qty : k == 0 ? qty - q2 : q2; string id = k == 0 ? oco : Guid.NewGuid().ToString();
+                    send.Add(ac.CreateOrder(inst, act, OrderType.StopMarket, OrderEntry.Manual, TimeInForce.Gtc, n, 0, stopPx, id, "PB-stop", Core.Globals.MaxDate, null));
+                    send.Add(ac.CreateOrder(inst, act, OrderType.Limit, OrderEntry.Manual, TimeInForce.Gtc, n, k == 0 ? tgtPx : tgtPx2, 0, id, "PB-tgt", Core.Globals.MaxDate, null));
+                }
+                ac.Submit(send.ToArray());
                 r.ExitsSentAt = DateTime.Now;
-                PXStore.Log(r.Account, "FILL entry @" + fill + " stop " + stopPx + " target " + tgtPx);
+                PXStore.Log(r.Account, "FILL entry @" + fill + " stop " + stopPx + " target " + tgtPx + (q2 > 0 ? " (" + q2 + " of " + qty + " at " + tgtPx2 + ")" : ""));
             }
             catch (Exception ex)
             {
@@ -4131,10 +4207,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Session = r.SessionName, Side = r.Dir > 0 ? "Long" : "Short", Qty = r.Qty, Pnl = Math.Round(pnl, 2),
                 R = r.PlannedRisk > 0 ? Math.Round(pnl / r.PlannedRisk, 3) : 0, ExpR = Math.Round(r.ExpR, 3),
                 Stage = r.Stage, RiskUsd = Math.Round(r.PlannedRisk, 2), StopPts = r.StopPts, TgtPts = Math.Round(r.TgtPts, 2), Rr = r.Rr,
-                Entry = r.EntryPrice, Strategy = r.StratName
+                Entry = r.EntryPrice, Strategy = r.StratName, Cost = CostOf(r, pnl)
             };
             PXStore.AddTrade(tr);
-            PXStore.Log(r.Account, "CLOSED pnl=" + pnl.ToString("F0") + " R=" + tr.R + " stage=" + r.Stage);
+            PXStore.Log(r.Account, "CLOSED pnl=" + pnl.ToString("F0") + " R=" + tr.R + " stage=" + r.Stage + (tr.Cost >= 0 ? " commission per contract=" + tr.Cost.ToString("F2") : ""));
+            r.NewFills();
             if (r.StratName != "adopted") CheckDecay();
         }
 
@@ -4326,7 +4403,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     double dayMax = cp / 100.0 * PXStore.BaseTarget(a, f) * PXStore.D("EvalDayCapPct", 0.9);
                     if (eq - r.DayStart >= dayMax)
                     {
-                        r.HaltedToday = true;
+                        r.HaltedToday = true; r.DayNote = "daily profit limit";
                         PXStore.Log(r.Account, "CONSISTENCY GUARD: today +" + (eq - r.DayStart).ToString("F0") + " >= $" + dayMax.ToString("F0") + ", no new entries today");
                     }
                 }
@@ -4362,7 +4439,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             if (f.DailyLossLimit > 0 && r.DayStart - eq >= f.DailyLossLimit * PXStore.D("DailyLossGuardPct", 0.95) && !r.HaltedToday)
             {
-                r.HaltedToday = true;
+                r.HaltedToday = true; r.DayNote = "daily loss limit";
                 PXStore.Log(r.Account, "DAILY LOSS GUARD day P&L=" + (eq - r.DayStart).ToString("F0"));
                 if (r.InTrade) try { FlatAcct(ac); } catch { }
             }
@@ -4423,9 +4500,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (f.EvalConsistencyPct > 0 && best > 0) need = Math.Max(target, best * 100.0 / f.EvalConsistencyPct);
             lock (PXStore.ConsistencyTarget) { PXStore.ConsistencyTarget[a.Account] = need; }
             why = "profit $" + profit.ToString("F0") + " / $" + target.ToString("F0") + ", " + days + " trading day(s), best day $" + best.ToString("F0");
-            if (profit < need - 0.01)
+            if (profit < target - 0.01 || (f.EvalConsistencyPct > 0 && best > profit * PXRisk.PassPct(f) / 100 + 0.01))
             {
-                r.EvalInfo = profit >= target ? "target hit but best day $" + best.ToString("F0") + " is over " + f.EvalConsistencyPct + "%: needs $" + need.ToString("F0") + " total" : "";
+                r.EvalInfo = profit >= target ? "target hit but best day $" + best.ToString("F0") + " is over " + PXRisk.PassPct(f) + "%: needs $" + need.ToString("F0") + " total" : "";
                 return false;
             }
             if (f.EvalMinDays > 0 && days < f.EvalMinDays) { r.EvalInfo = "target hit, needs " + f.EvalMinDays + " trading days (has " + days + ")"; return false; }
@@ -4465,7 +4542,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // with no new bracket, so it shows IN TRADE and is closed at FlattenTime like any other trade
                     if (!r.InTrade)
                     {
-                        r.InTrade = true; r.ExitsPlaced = true; r.FlatChecks = 0; r.StopPts = 0; r.TgtPts = 0; r.Rr = 0; r.PlannedRisk = 0;
+                        r.NewFills(); r.InTrade = true; r.ExitsPlaced = true; r.FlatChecks = 0; r.StopPts = 0; r.TgtPts = 0; r.Rr = 0; r.PlannedRisk = 0;
                         r.Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = p.Quantity; r.EntryPrice = p.AveragePrice;
                         r.EntryTime = DateTime.Now; r.ExitsSentAt = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted";
                         r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
@@ -4497,7 +4574,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 bool was = r.InTrade;
                 r.InTrade = true; r.Dir = p.MarketPosition == MarketPosition.Long ? 1 : -1; r.Qty = p.Quantity;
-                if (!was) { r.PlannedRisk = 0; r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted"; r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); }
+                if (!was) { r.NewFills(); r.PlannedRisk = 0; r.EntryTime = DateTime.Now; r.SessionName = "ADOPTED"; r.StratName = "adopted"; r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); }
                 if (r.StopPts <= 0 || !was) { r.StopPts = stop; r.TgtPts = tgt; r.Rr = Math.Round(tgt / stop, 2); }
                 r.ExitsPlaced = false;
                 PXStore.Log(r.Account, "BRACKET GUARD orders seen: " + OrdersText(ac));
@@ -4878,7 +4955,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     PXAccount a = AccountRow(r.Account);
                     if (a == null) continue;
-                    string st = r.Halted ? "HALTED: " + r.HaltReason : r.Offline ? "offline" : r.HaltedToday ? "paused today" : r.EvalInfo.Length > 0 && r.EvalInfo != "passed" ? r.EvalInfo
+                    string st = r.Halted ? "HALTED: " + r.HaltReason : r.Offline ? "offline" : r.HaltedToday && !r.InTrade ? "done for today (" + r.DayNote + ")" : r.EvalInfo.Length > 0 && r.EvalInfo != "passed" ? r.EvalInfo
                         : Paused ? "paused: " + PauseReason : r.InTrade ? "IN TRADE" : a.MaxTradesPerDay > 0 && r.TradesToday >= a.MaxTradesPerDay ? "done for today" : "ready";
                     list.Add(new PXDash
                     {
@@ -5298,7 +5375,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXDash d = e.Row.DataContext as PXDash;
                 if (d == null) return;
                 string st = d.Status ?? "";
-                e.Row.Background = st.StartsWith("HALTED: disabled") || st == "done for today" ? RowGrey : st.StartsWith("HALTED") ? RowRed : st == "offline" ? RowOrange
+                e.Row.Background = st.StartsWith("HALTED: disabled") || st.StartsWith("done for today") ? RowGrey : st.StartsWith("HALTED") ? RowRed : st == "offline" ? RowOrange
                     : st == "IN TRADE" ? RowBlue : st.StartsWith("paused") ? RowYellow : RowGreen;
                 e.Row.Foreground = Ink;
                 e.Row.BorderBrush = d.IsNext ? Blue : null; e.Row.BorderThickness = new Thickness(d.IsNext ? 3 : 0); e.Row.FontWeight = d.IsNext ? FontWeights.Bold : FontWeights.Normal;

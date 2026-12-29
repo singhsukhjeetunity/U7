@@ -1,4 +1,4 @@
-# U7 (v23)
+# U7 (v24)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -25,7 +25,7 @@ Only one copy of U7 can be in that folder.
 - **Hedging:** if another account at the same company is long, SELL is off for this one (at Lucid: any of your accounts
   at any firm). Skip to an account at another firm if you want the other side.
 - An account leaves the line after "Max trades / day" (Accounts tab, 0 = no limit). The table then says
-  "done for today".
+  "done for today". It also says so, with the reason, once the day's profit or loss limit is reached.
 - To try it out, use sim accounts: they work like real ones.
 - **Open trades** appear under the buttons with their live profit (before commission). **Close** ends that one trade at the
   market price, without asking again.
@@ -72,8 +72,12 @@ CostPerMicro). A row for the account's firm plan wins over a row for any firm.
   counting on commission (sims charge none). The same goes for a smaller trade whose loss would leave less than 3% of the drawdown. If the
   firm allows so few contracts that MaxStopPts gets in the way by a few points, the stop goes that little bit wider. At a daily loss limit
   the loss is spread so that the last trade still has something worth risking.
-- After its first win at the target U7 knows what the account really pays in commission and uses that for later targets. So two equal
-  wins meet a 50% consistency rule.
+- **Commission:** NinjaTrader reports it with every fill, and U7 sets the target from it, also on an account's first trade. Before that it
+  shows an estimate: what your other accounts at that company were charged, else $2.24 per MNQ. Sims charge nothing unless you set a
+  commission for them in NinjaTrader. Trades.csv has the real cost per contract in the column Cost.
+- **Wins never end a few dollars short.** Targets are rounded up. If a win must match the best day (50% consistency), U7 may split the target
+  over two prices one tick apart. Targets go a little past MaxTargetPts if that saves a trade.
+- **Lucid Flex with the 50% add-on:** Lucid's page shows a cushion, a best day of 52% still passes. U7 aims for 50% and accepts 52%.
 - Always kept: the firm's contract limit, never more than 4 x the target at risk, and at most 90% of a daily loss limit.
 - An account with less than 3% of its drawdown left is taken out of line, with a to-do to replace it.
 - Meant for **one trade per account a day** (Max trades / day = 1 on the Accounts tab).
