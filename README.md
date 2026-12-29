@@ -1,7 +1,7 @@
-# U7 (v24)
+# U7 (v25)
 
-U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
-U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
+U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. U7 tells you when and
+which side (the 5-a-day strategy); you press the button. U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
 payouts and to-dos.
 
 ## Install / update
@@ -36,7 +36,7 @@ an eval reaches its target, at 95% of a daily loss limit, at a breach, when a st
 
 ## Firms
 The Firms tab holds only firms that connect to NinjaTrader. **Trading** column:
-- **Allowed** (green): the firm lets you run your own bot. Clicks and automatic signals.
+- **Allowed** (green): the firm lets you run your own bot. U7 itself only trades on your clicks.
 - **Manual only** (blue): Apex, Take Profit Trader (TPT), Tradeify, TradeDay. Your clicks only.
 - **Banned** (red): never traded. Set it yourself if you want a firm left alone.
 
@@ -66,8 +66,8 @@ CostPerMicro). A row for the account's firm plan wins over a row for any firm.
 - *One win makes $*: the target of one trade. The last win is cut to what is still missing. *Build up to $ profit*: stop building
   there. Example Lucid Flex 25K: risk $1,000 to make $625, twice; then $1,000 to make $1,500; then $330 to make $110 until there
   are 5 winning days; after a payout, back up to $2,000.
-- U7 works out contracts, stop and target from the dollars, for a stop of about 50 points. Fewer contracts allowed = wider stop
-  (up to MaxStopPts 100). Targets end at MaxTargetPts 150; a bigger one takes a second win.
+- U7 works out contracts, stop and target from the dollars. While the 5-a-day rule is on, it aims for a stop of 0.15 x the average day
+  range (StopRangePct), otherwise for the stop in the row, about 50 points. Fewer contracts allowed = wider stop (up to MaxStopPts 100). Targets end at MaxTargetPts 150; a bigger one takes a second win.
 - **A full loss ends the account.** When everything above the floor is at risk, the stop sits on the first tick past the floor, without
   counting on commission (sims charge none). The same goes for a smaller trade whose loss would leave less than 3% of the drawdown. If the
   firm allows so few contracts that MaxStopPts gets in the way by a few points, the stop goes that little bit wider. At a daily loss limit
@@ -138,24 +138,54 @@ on the Ledger tab. Check the amount, press ✓. ✕ throws the suggestion away. 
   Bankroll now = money set aside at the start + payouts - all costs in the ledger.
 - **One line per eval**, with its funded account: cost, payouts, profit.
 
-## Signals: U7 tells you when to press
-In Manual mode U7 checks a rule on every closed 1-minute bar (setting SignalRule). On a signal:
+## Signals: the 5-a-day strategy
+Every 5 minutes from 9:35 to 13:00 New York, U7 picks a side. The first line that fits decides:
+1. Price is above last week's high: buy. Below last week's low: sell. (Highs and lows between 9:30 and 16:00.)
+2. The last hour was clean (it went one way for more than 0.4 of the distance it moved in total): follow it. From 10:30 on.
+3. Otherwise the side of today's 9:30 open: above it buy, below it sell.
+
+**When it tells you to trade**
+- No trade open: at the next check.
+- A trade is open: it waits for it to close, unless the day is behind schedule. Trades 1 to 5 are due by 9:35, 10:25, 11:15, 12:05 and
+  13:00. When behind, it asks for one more next to the open trade, on the same side, on the next account.
+- **Done for the day after 3 blown accounts.** Open trades count as if they lose, so a fourth account can't blow. With 3 trades open U7
+  waits for one to close. This limit also blocks your own BUY and SELL clicks. After a restart U7 still knows the count.
+- No signals on days with an early close: the strategy was only tested on full days.
+- With one trade per account a day, 5 trades need 5 accounts. With fewer, U7 goes quiet when all have traded. With more, it goes on
+  one trade at a time after the fifth, until 13:00.
+
+**The signal**
 - a rising sound (BUY) or a falling one (SELL), and a small window on top of your other windows with the account, size,
   stop, target, risk and one button (not while Small view is open, which is on top already). One click there places the trade. It never takes the keyboard focus.
 - on the Dashboard the right button flashes and counts down. The other side is off until you click, pass or run out of time.
-- *Not this one* passes on it. After 120 seconds (SignalValidSec) it counts as missed.
+- *Not this one* passes on it. After 120 seconds (SignalValidSec) it counts as missed, and the next check can ask again.
 - If the first account in line would hedge, U7 brings up the first one that may take that side.
-- One signal is one trade on one account. U7 still sends nothing without your click.
+- One signal is one trade on one account. U7 sends nothing without your click.
 
-**The Placeholder rule has no edge.** It is a 9 / 21 average cross, about 16 signals a day between 9:30 and 15:30, and only
-there to try the alerts on sim. Its trades have Strategy = Placeholder and stay out of your statistics. The real rule goes
-into `PXEngine.RuleSignal`. SignalRule = FairValue uses U7's NY open rule instead; Off = no signals.
-Signals.csv lists every signal, what became of it, how many seconds you took and the price at that moment.
+**Price history:** the rule needs last week and the last 14 full days of MNQ 1-minute prices, which U7 loads from NinjaTrader once a day.
+If a day is missing, the banner says *ON - BUT NO SIGNALS* and which day, and U7 tries again every 2 minutes. It never signals on incomplete
+levels. Your buttons still work. The Health checks show the levels in use.
+
+**Settings tab, group "5 a day"** (a change counts from the next check on):
+
+| Setting | Built in | What it does |
+|---|---|---|
+| SignalRule | FiveADay | Off = no signals |
+| EntryHours | 09:35-13:00 | first and last check, New York |
+| CheckEveryMin | 5 | minutes between checks |
+| LastWeekRule, LastHourRule, OpenSideRule | true | switch steps 1, 2 and 3 on or off |
+| CleanMovePct, CleanMoveMin | 0.4, 60 | how clean the last hour must be, and how long that "hour" is |
+| StopRangePct, StopRangeDays | 0.15, 14 | the stop to aim for as a share of the average day range; 0 = the stop of the Risk & RR row |
+| CatchUpTimes | 09:35;10:25;11:15;12:05;13:00 | when trade 1, 2, 3 ... is due; empty = never two at once |
+| MaxOpenTrades | 5 | most trades open at once |
+| StopAfterBlown | 3 | blown accounts that end the day; 0 = no limit |
+
+The edge is small and other numbers than these were not tested together. A value U7 can't read stops the signals and the banner says which one.
+
+Signals.csv lists every signal, the reason for its side, what became of it, how many seconds you took and the price at that moment.
 The U7 window must stay open (minimised is fine). Pick the rule, sound and pop-up at the top of the Dashboard. *Try the alert* shows a sample at any time, also with the market closed.
 
-## Automatic signals (off)
-Settings > Strategy = FairValue switches U7's own NY open signals on, for firms marked Allowed only. Then Stop, Start and
-reopen the window to see its settings and sessions.
+The first start of v25 removes the settings of the older rules. A copy stays in `Settings-before-v25.csv`.
 
 ## Safety and restarts
 - After a restart, trades taken today, the day's start balance and the drawdown peak come back from disk. An open position
@@ -167,7 +197,7 @@ reopen the window to see its settings and sessions.
 - Contract roll: the banner warns 5 days before. Change Instrument, Save & apply, Stop, Start.
 
 ## Files (`Documents\NinjaTrader 8\U7\`)
-Accounts, Firms, RiskRules, Goals, Sessions, Settings, Ledger, LedgerToConfirm, LedgerAccounts, MonthlyCosts, Bankroll, Todo, Trades and Signals (.csv), `logs\<account>.log`, `state\`.
+Accounts, Firms, RiskRules, Goals, Settings, Ledger, LedgerToConfirm, LedgerAccounts, MonthlyCosts, Bankroll, Todo, Trades and Signals (.csv), `logs\<account>.log`, `state\`.
 In Trades.csv your clicks have Strategy = Manual.
 
 ## Known limits

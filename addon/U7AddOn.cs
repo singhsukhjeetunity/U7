@@ -24,6 +24,9 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v25 (5 a day): U7's own signal rule is now the tested 5-a-day strategy (class PXFive): side from last week's range, a clean last hour or the
+// 9:30 open, checked every 5 minutes from 9:35 to 13:00 New York, with catch-up trades on slow days and a stop for the day after 3 blown accounts.
+// Every number is on the Settings tab. The older rules (test rule, NY open rule, automatic trading) are gone.
 // v24 (real commission): U7 reads the commission of every fill and sizes targets with it, so rounding or a wrong guess never costs an extra
 // trade. If the last eval win must match the first one, the target is split over two prices a tick apart. "Done for today" instead of "paused".
 // v23 (losses end the account): when a trade risks everything above the drawdown floor, its stop sits on the first tick past the floor, costs
@@ -35,17 +38,15 @@ using NinjaTrader.NinjaScript;
 // v18 (firm rules): every firm row rechecked on the firms' own sites on 2026-12-25; saved rows get the new values except where you edited them.
 // v17 (screen): list of open trades with live profit and a Close button, the account that is next stands out in the table,
 // "Eval passed" and "Payout taken" fill in the rows and the ledger, signal bar and small view on the Dashboard.
-// v16 (signal alerts): U7 reads the signal itself from the 1-minute bars (setting SignalRule) and tells you to press: sound,
-// lit button, pop-up on top of your other windows, countdown. It still sends nothing until you click. The rule in use is a
-// PLACEHOLDER without an edge; the real rule goes into PXEngine.RuleSignal.
-// v15 (button-press trading): U7 creates no signals of its own unless you switch that on. You press BUY or SELL on the
+// v16 (signal alerts): U7 reads the signal itself from the 1-minute bars and tells you to press: sound, lit button, pop-up on top of
+// your other windows, countdown. It still sends nothing until you click.
+// v15 (button-press trading): U7 never trades by itself. You press BUY or SELL on the
 // Dashboard; U7 picks the next account in line and places one trade with the size, stop and target of its stage.
 //   * one click = one trade on one account, never the same signal on several accounts
 //   * the "Next up" panel shows account, size, stop, target and dollar risk before the click; Skip moves on
-//   * firms whose rules ban bots are "Manual only": clicks work, automatic signals never reach them
+//   * firms whose rules ban bots are "Manual only": your clicks work there, a bot would not be allowed
 //   * risk and RR depend on the account's STAGE; the optimizer (Risk & RR tab) simulates a firm's own rules and
 //     suggests risk and RR for every stage, saved as rows for that firm plan
-//   * optional: Strategy = FairValue lets U7 trade its own NY open signals on firms marked Allowed
 // v13.1: hedge guard. Before every entry, skip any account whose entry would be the opposite side of a position
 //     or working entry in the same product group on another account at the same company (and, for companies in
 //     HedgeCrossFirm such as Lucid, at any firm). See PXHedge and the HedgeGuard / HedgeCrossFirm settings.
@@ -78,7 +79,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public int MaxPayouts { get; set; }          // the firm closes the account after this many payouts (0 = no limit)
         public double MinCycleProfit { get; set; }   // profit a payout cycle must make before a request (0 = no rule)
         public double EvalLockAbove { get; set; }    // eval floor stops at InitialBalance + this when it differs from funded (0 = same as LockAbove)
-        public string Automation { get; set; }       // Allowed | Manual only (your clicks only, no automatic signals) | Banned (never traded)
+        public string Automation { get; set; }       // Allowed | Manual only (your clicks only, the firm bans bots) | Banned (never traded)
         public string RulesVerified { get; set; }    // date you last checked the firm's rules
         public double EvalConsistencyPct { get; set; } // eval: best day must be <= this % of total eval profit (0 = no rule)
         public int EvalMinDays { get; set; }         // eval: minimum trading days before it can pass (0 = no rule)
@@ -103,17 +104,14 @@ namespace NinjaTrader.NinjaScript.AddOns
         public double StartBalance { get; set; }     // balance when this State began / after last payout
         public double ProfitTarget { get; set; }     // Eval only; 0 = use the firm's profit target
         public double PayoutThreshold { get; set; }  // Funded only, 0 = firm PayoutCap
-        public int StartOffsetMin { get; set; }      // minutes after open before this account may enter
         public int MaxTradesPerDay { get; set; }      // total per trading day (18:00 ET to 18:00 ET), 0 = no limit
         public string CycleStart { get; set; }       // yyyy-MM-dd: trades from this day count toward the current payout cycle (set it after each payout)
         public int PayoutsTaken { get; set; }        // informational
         public bool Enabled { get; set; }
-        public string Sessions { get; set; }          // which sessions this account trades, e.g. NY;PM;6PM;8PM or ALL
-        public int MaxTradesPerSession { get; set; }  // per session budget (still capped by MaxTradesPerDay)
         public int Priority { get; set; }             // 1 gets the first signal, then 2, ... ; 0 = after numbered accounts
         public double InitialBalance { get; set; }    // account size at purchase; the trailing drawdown locks here (0 = SizeK x 1000)
         public string ForceStage { get; set; }        // testing only: force a risk stage (blank = automatic)
-        public PXAccount() { State = "Eval"; SizeK = 50; MaxTradesPerDay = 1; Sessions = "NY"; MaxTradesPerSession = 1; }
+        public PXAccount() { State = "Eval"; SizeK = 50; MaxTradesPerDay = 1; }
     }
 
     // One row per account STAGE. The engine picks the row for the account's current stage (a row for its firm plan first, else a row for
@@ -155,16 +153,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         public double AvgEvalCost { get; set; }      // what one eval costs you all-in ($)
         public string Notes { get; set; }
         public PXGoal() { Month = DateTime.Now.ToString("yyyy-MM"); ActiveAccounts = 25; FundedTarget = 5; PayoutCount = 3; PayoutUsd = 1500; FeeBudget = 2500; AvgEvalCost = 100; Notes = ""; }
-    }
-
-    public class PXSession
-    {
-        public string Name { get; set; }
-        public bool Enabled { get; set; }
-        public int FairBarTime { get; set; }         // HHmmss ET; the bar that closes at this time is the fair price
-        public int EndTime { get; set; }             // HHmmss ET; no new entries at/after, session trades flattened
-        public int ReversionMinutes { get; set; }
-        public PXSession() { Enabled = true; ReversionMinutes = 35; }
     }
 
     public class PXSetting
@@ -313,7 +301,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         public double Price;
         public DateTime At, Until;
         public string Side { get { return Dir > 0 ? "BUY" : "SELL"; } }
-        public bool IsTest { get { return Rule == "Placeholder"; } }   // no edge: its trades stay out of the statistics
         public int SecondsLeft { get { return Math.Max(0, (int)Math.Ceiling((Until - DateTime.Now).TotalSeconds)); } }
     }
 
@@ -417,7 +404,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         public static List<PXAccount> Accounts = new List<PXAccount>();
         public static List<PXRiskRule> Rules = new List<PXRiskRule>();
         public static List<PXGoal> Goals = new List<PXGoal>();
-        public static List<PXSession> Sessions = new List<PXSession>();
         public static List<PXSetting> Settings = new List<PXSetting>();
         public static List<PXLedger> Ledger = new List<PXLedger>();
         public static List<PXTrade> Trades = new List<PXTrade>();
@@ -430,9 +416,20 @@ namespace NinjaTrader.NinjaScript.AddOns
         static readonly string[][] DefaultSettings = new string[][]
         {
             new[] { "Instrument", "MNQ 03-27" },       // update at each contract roll (the status light warns you before the roll)
-            new[] { "Strategy", "Manual" },            // Manual = you press BUY / SELL | FairValue = U7 also trades its own NY open signals
-            new[] { "SignalRule", "Placeholder" },     // Placeholder | FairValue | Off: the rule U7 watches for you; you still press the button
-            new[] { "SignalHours", "09:30-15:30" },    // New York time in which the Placeholder rule may signal
+            new[] { "SignalRule", "FiveADay" },        // FiveADay | Off: the rule U7 watches for you; you still press the button
+            // the 5-a-day strategy (see PXFive); these are the tested values
+            new[] { "EntryHours", "09:35-13:00" },     // first and last check for an entry, New York time
+            new[] { "CheckEveryMin", "5" },
+            new[] { "LastWeekRule", "true" },
+            new[] { "LastHourRule", "true" },
+            new[] { "CleanMovePct", "0.4" },
+            new[] { "CleanMoveMin", "60" },
+            new[] { "OpenSideRule", "true" },
+            new[] { "StopRangePct", "0.15" },
+            new[] { "StopRangeDays", "14" },
+            new[] { "CatchUpTimes", "09:35;10:25;11:15;12:05;13:00" },
+            new[] { "MaxOpenTrades", "5" },
+            new[] { "StopAfterBlown", "3" },
             new[] { "SignalValidSec", "120" },         // a signal not clicked within this many seconds counts as missed
             new[] { "SignalSound", "true" },
             new[] { "SignalPopup", "true" },
@@ -445,11 +442,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             // CME equity futures holiday closures and early closes, New York time "start>end" (Globex, from CME's holiday calendar
             // via third-party summaries, Dec 2026). Add next year's when CME publishes them.
             new[] { "MarketClosures", PXCal.DefaultClosures },
-            new[] { "MinBodyAtr", "1.0" },
-            new[] { "BosLookback", "10" },             // v8: 10 tested better than 5 on 2025-2026 MNQ data
-            new[] { "MinExtensionPoints", "15" },
-            new[] { "SignalCooldownBars", "2" },       // ignore new signals for this many bars after one is taken
-            new[] { "OneReversionPerSession", "true" }, // only one reversion per session across all accounts (JJ rule)
             new[] { "MaxTotalContracts", "0" },        // 0 = off; cap on total open contracts across accounts
             new[] { "HedgeGuard", "Firm" },            // v13.1: Firm = no opposite sides at one company (+ HedgeCrossFirm); All = none across any accounts; Off
             new[] { "HedgeCrossFirm", "Lucid;FTMO" },       // v13.1: companies whose rules also ban hedging against accounts at other firms (; separated)
@@ -472,7 +464,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Settings that newer versions no longer have.
         static readonly string[] Obsolete = { "PracticeEveryMin", "PracticeStart", "PracticeEnd", "PracticeFlatten", "UseStrategyStop", "TradeMode",
             "MaxEntriesPerBar", "AllowTestOnNonSim", "MaxUnrecoveredPerFirm",
-            "EvalNearTargetPct", "FundedNearPayoutPct", "LowBufferPct", "MaxRiskPctOfBuffer", "RaiseToWinDayMin", "MinOneContract" };   // the last six: v21
+            "EvalNearTargetPct", "FundedNearPayoutPct", "LowBufferPct", "MaxRiskPctOfBuffer", "RaiseToWinDayMin", "MinOneContract",   // these six: v21
+            "Strategy", "SignalHours", "MinBodyAtr", "BosLookback", "MinExtensionPoints", "SignalCooldownBars", "OneReversionPerSession" };   // v25
 
         // First start of v15 on an existing data folder: a full copy is kept, so the older version can be put back.
         static void BackupBeforeV15()
@@ -490,8 +483,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Moves v13 / v14 data to v15: no Practice signals, new firm list, "Manual only" firms.
         static void MigrateV15()
         {
-            PXSetting st = Settings.FirstOrDefault(x => x.Key == "Strategy");
-            if (st != null) st.Value = "Manual";
             PXSetting pf = Settings.FirstOrDefault(x => x.Key == "PracticeFlatten");
             if (pf != null && !Settings.Any(x => x.Key == "FlattenTime")) Settings.Add(new PXSetting { Key = "FlattenTime", Value = pf.Value });
             Settings.RemoveAll(x => Obsolete.Contains(x.Key));
@@ -598,6 +589,15 @@ namespace NinjaTrader.NinjaScript.AddOns
             Settings.RemoveAll(x => Obsolete.Contains(x.Key));
         }
 
+        // v25: the 5-a-day strategy replaces the test rule, the NY open rule and automatic trading. Off stays off.
+        static void MigrateV25()
+        {
+            string now = Path.Combine(Dir, "Settings.csv"), copy = Path.Combine(Dir, "Settings-before-v25.csv");
+            if (File.Exists(now) && !File.Exists(copy)) File.Copy(now, copy);
+            foreach (PXSetting s in Settings) if (s.Key == "SignalRule" && !"Off".Equals((s.Value ?? "").Trim(), StringComparison.OrdinalIgnoreCase)) s.Value = "FiveADay";
+            Settings.RemoveAll(x => Obsolete.Contains(x.Key));
+        }
+
         static void UpdateFirmsV18()
         {
             UpdateFirms(V18Old, V18OldNotes);
@@ -642,14 +642,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 foreach (PXRiskRule r in Rules) if (r.Firm == null) r.Firm = "";
                 Goals = PXCsv.Load<PXGoal>("Goals.csv");
                 if (Goals.Count == 0) Goals.Add(new PXGoal());
-                Sessions = PXCsv.Load<PXSession>("Sessions.csv");
                 Settings = PXCsv.Load<PXSetting>("Settings.csv");
                 Ledger = PXCsv.Load<PXLedger>("Ledger.csv");
                 foreach (PXLedger l in Ledger) { if (l.Type == "Fee") l.Type = "Other cost"; if (l.Note == null) l.Note = ""; if (l.Account == null) l.Account = ""; }
                 PXBooks.Load();
                 Trades = PXCsv.Load<PXTrade>("Trades.csv");
                 Todos = PXCsv.Load<PXTodo>("Todo.csv");
-                if (Sessions.Count == 0) Sessions = DefaultSessions();
                 Firms.RemoveAll(f => f.Firm == "ExampleFirm");
                 foreach (PXFirm f in Firms) { if (f.Company == null) f.Company = ""; if (f.Plan == null) f.Plan = ""; }
                 foreach (PXFirm f in Firms) { if (f.FundedDrawdownType == null) f.FundedDrawdownType = ""; if (f.FundedScaling == null) f.FundedScaling = ""; if (f.PayoutCaps == null) f.PayoutCaps = ""; }
@@ -671,6 +669,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     Settings.Add(new PXSetting { Key = "MigratedV21", Value = "1" });
                     moved = true;
                 }
+                if (!Settings.Any(x => x.Key == "MigratedV25"))
+                {
+                    MigrateV25();
+                    Settings.Add(new PXSetting { Key = "MigratedV25", Value = "1" });
+                    moved = true;
+                }
                 foreach (PXFirm d in DefaultFirms())
                     if (!Firms.Any(x => x.Firm == d.Firm)) Firms.Add(d);
                 foreach (string[] d in DefaultSettings)
@@ -681,7 +685,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     AddTodo("SETUP: Settings tab - set Instrument to the current MNQ contract (e.g. MNQ 03-27)");
                     AddTodo("SETUP: connect prop accounts in NinjaTrader, then Accounts tab > Import from NinjaTrader; pick Firm from the dropdown, set State, tick Enabled, Save & apply");
                     AddTodo("SETUP: confirm each firm's rules on its own help center (Firms tab) and update RulesVerified");
-                    AddTodo("SETUP: Apex, Take Profit Trader and Tradeify are Manual only: your clicks trade there, automatic signals never do. Ask Apex and Take Profit Trader in writing whether an order button that attaches the stop and target is fine");
+                    AddTodo("SETUP: Apex, Take Profit Trader and Tradeify are Manual only: your clicks trade there, a bot is not allowed. Ask Apex and Take Profit Trader in writing whether an order button that attaches the stop and target is fine");
                     AddTodo("FIRST SIM RUN: press BUY on the Dashboard with a sim account next up, then confirm in NinjaTrader's Orders tab that the entry gets a linked stop and target");
                 }
                 loaded = true;
@@ -935,19 +939,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             return t;
         }
 
-        // NY = public (9:30 open, trades stop after 11:00, reversion within first 35 min).
-        // PM / 6PM / 8PM: JJ trades these sessions but exact end times are not public: ASSUMED, edit on Sessions tab.
-        static List<PXSession> DefaultSessions()
-        {
-            return new List<PXSession>
-            {
-                new PXSession { Name = "NY",  FairBarTime = 93000,  EndTime = 110000, ReversionMinutes = 35 },
-                new PXSession { Name = "PM",  FairBarTime = 140000, EndTime = 150000, ReversionMinutes = 35 },
-                new PXSession { Name = "6PM", FairBarTime = 180000, EndTime = 190000, ReversionMinutes = 35 },
-                new PXSession { Name = "8PM", FairBarTime = 200000, EndTime = 210000, ReversionMinutes = 35 }
-            };
-        }
-
         public static void SaveAll()
         {
             lock (Gate)
@@ -956,7 +947,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXCsv.Save("Accounts.csv", Accounts);
                 PXCsv.Save("RiskRules.csv", Rules);
                 PXCsv.Save("Goals.csv", Goals);
-                PXCsv.Save("Sessions.csv", Sessions);
                 PXCsv.Save("Settings.csv", Settings);
                 PXCsv.Save("Ledger.csv", Ledger);
                 PXBooks.SaveUser();
@@ -965,22 +955,28 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // Group and one-line description for every setting (shown on the Settings tab).
+        const string Five = "2 Strategy: 5 a day";
         static readonly Dictionary<string, string[]> Meta = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
             { "Instrument", new[] { "1 Market", "Contract to trade, e.g. MNQ 03-27. Change it at each roll (the status light warns you)." } },
-            { "Strategy", new[] { "2 Trading", "Manual = U7 never trades by itself, you press BUY or SELL. FairValue = U7 also trades its own NY open signals on firms marked Allowed (press Stop, then Start, and reopen this window to see its settings)." } },
-            { "SignalRule", new[] { "2 Trading", "What U7 watches for you in Manual mode. Placeholder = 9 / 21 average cross, ONLY for trying out the alerts, it has no edge. FairValue = U7's NY open rule. Off = no signals. Also on the Dashboard." } },
-            { "SignalHours", new[] { "2 Trading", "New York time in which the Placeholder rule may signal, e.g. 09:30-15:30, or 18:00-15:30 for the whole session. FairValue uses its own session times." } },
+            { "SignalRule", new[] { Five, "FiveADay = U7 watches the 5-a-day strategy and tells you when to press. Off = no signals, you decide when to click. Also on the Dashboard." } },
+            { "EntryHours", new[] { Five, "New York time of the first and the last check for an entry. Tested: 09:35-13:00. 13:00 is still a check." } },
+            { "CheckEveryMin", new[] { Five, "Minutes between two checks. Tested: 5." } },
+            { "LastWeekRule", new[] { Five, "true = first choice: above last week's high buy, below last week's low sell (last week's 9:30-16:00 range)." } },
+            { "LastHourRule", new[] { Five, "true = second choice, inside last week's range: follow the last hour if it moved cleanly (from 10:30 on)." } },
+            { "CleanMovePct", new[] { Five, "How clean the last hour must be: its net move as a share of the distance travelled, on 5-minute closes. Tested: 0.4 (more than 40%)." } },
+            { "CleanMoveMin", new[] { Five, "Length of that last hour in minutes, a multiple of 5. Tested: 60." } },
+            { "OpenSideRule", new[] { Five, "true = backup when the two above have no side: above today's 9:30 open buy, below it sell. About half of all trades come from it. false = fewer than 5 trades on many days." } },
+            { "StopRangePct", new[] { Five, "Stop to aim for, as a share of the average 9:30-16:00 range of the last days. Tested: 0.15. U7 picks the contracts for it, then moves the stop out so that a full loss still ends the account. 0 = use the Stop column on Risk & RR." } },
+            { "StopRangeDays", new[] { Five, "Full trading days in that average, 2 to 20. Tested: 14." } },
+            { "CatchUpTimes", new[] { Five, "The schedule, New York time: by the first time trade 1 must have started, by the second time trade 2, and so on. Behind it, U7 tells you to open the next trade next to the open one, on the same side. Blank = never two at once." } },
+            { "MaxOpenTrades", new[] { Five, "Most trades open at the same time through catching up. Tested: 5. StopAfterBlown counts open trades too, so with 3 there are never more than 3 open." } },
+            { "StopAfterBlown", new[] { Five, "Stop for the day after this many blown accounts. Trades still open count as if they will lose, so the number can never be passed. Holds for your own clicks too. 0 = no limit." } },
             { "SignalValidSec", new[] { "2 Trading", "How long a signal waits for your click before it counts as missed." } },
             { "SignalSound", new[] { "2 Trading", "true = a rising sound for BUY, a falling one for SELL." } },
             { "SignalPopup", new[] { "2 Trading", "true = a small window on top of your other windows with the button in it. The U7 window must be open (it may be minimised)." } },
             { "FlattenTime", new[] { "2 Trading", "Trades still open are closed at this time, New York HHmmss. BUY and SELL are off from then until 18:00." } },
             { "ManualClickGapSec", new[] { "2 Trading", "A second click within this many seconds is ignored, so a double-click cannot place two trades." } },
-            { "MinBodyAtr", new[] { "6 Automatic signals", "FairValue: displacement candle body must be at least this x ATR(14)." } },
-            { "BosLookback", new[] { "6 Automatic signals", "FairValue: bars looked back for the break of structure." } },
-            { "MinExtensionPoints", new[] { "6 Automatic signals", "FairValue: reversion only when price is this many points from fair value." } },
-            { "SignalCooldownBars", new[] { "6 Automatic signals", "Ignore new signals for this many bars after one is taken." } },
-            { "OneReversionPerSession", new[] { "6 Automatic signals", "FairValue: only one reversion per session." } },
             { "EvalConsistencyGuard", new[] { "4 Safety", "Evals with a consistency rule: no new entries for the day once today's profit nears the biggest day the rule allows." } },
             { "EvalDayCapPct", new[] { "4 Safety", "How close to that biggest allowed day to stop (0.9 = 90%)." } },
             { "CostPerMicro", new[] { "3 Risk stages", "First guess of commission and slippage of one MNQ for a whole trade, in dollars. Once U7 has seen what an account is really charged, it uses that for the targets." } },
@@ -1004,6 +1000,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             { "OptEvalDays", new[] { "3 Risk stages", "Optimizer: trading days one eval may take before it counts as failed." } },
             { "OptFundedDays", new[] { "3 Risk stages", "Optimizer: trading days a funded account is followed." } }
         };
+        // The strategy's settings in the order of the list above, the others by name.
+        public static int SettingOrder(string key)
+        {
+            return SettingMeta(key, 0) == Five ? Array.FindIndex(DefaultSettings, x => x[0] == key) : 0;
+        }
         public static string SettingMeta(string key, int i)
         {
             string[] m;
@@ -1012,7 +1013,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // Moves the whole U7 data folder to a dated backup folder, then starts fresh.
-        // everything = false keeps your setup (accounts, firms, risk rules, goals, sessions, settings) and clears history only.
+        // everything = false keeps your setup (accounts, firms, risk rules, goals, settings) and clears history only.
         public static string ResetData(bool everything)
         {
             lock (Gate)
@@ -1024,14 +1025,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Directory.CreateDirectory(dir);
                 if (!everything)
                 {
-                    foreach (string f in new[] { "Accounts.csv", "Firms.csv", "RiskRules.csv", "Goals.csv", "Sessions.csv", "Settings.csv", "MonthlyCosts.csv", "Bankroll.csv" })
+                    foreach (string f in new[] { "Accounts.csv", "Firms.csv", "RiskRules.csv", "Goals.csv", "Settings.csv", "MonthlyCosts.csv", "Bankroll.csv" })
                     {
                         string src = Path.Combine(backup, f);
                         if (File.Exists(src)) File.Copy(src, Path.Combine(dir, f));
                     }
                 }
                 Firms = new List<PXFirm>(); Accounts = new List<PXAccount>(); Rules = new List<PXRiskRule>();
-                Goals = new List<PXGoal>(); Sessions = new List<PXSession>(); Settings = new List<PXSetting>(); Ledger = new List<PXLedger>();
+                Goals = new List<PXGoal>(); Settings = new List<PXSetting>(); Ledger = new List<PXLedger>();
                 Trades = new List<PXTrade>(); Todos = new List<PXTodo>();
                 loaded = false;
                 LoadOnce();
@@ -1152,7 +1153,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (to != null && to.Enabled) return name + " is already in use as another account. Pick the new funded account.";
                 if (to == null) { to = new PXAccount { Account = name }; rows.Insert(rows.IndexOf(a) + 1, to); }
                 to.Firm = a.Firm; to.SizeK = a.SizeK; to.InitialBalance = a.InitialBalance; to.Priority = a.Priority; to.MaxTradesPerDay = a.MaxTradesPerDay;
-                to.Sessions = a.Sessions; to.MaxTradesPerSession = a.MaxTradesPerSession; to.StartOffsetMin = a.StartOffsetMin;
                 a.Enabled = false;
             }
             to.State = "Funded"; to.StartBalance = start; to.CycleStart = Today; to.PayoutsTaken = 0; to.ProfitTarget = 0; to.PayoutThreshold = 0; to.ForceStage = ""; to.Enabled = true;
@@ -1189,14 +1189,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 
     public static class PXStats
     {
-        // z-score of live mean R versus expected mean R. Negative = live edge worse than expected.
+        // z-score of live mean R versus expected mean R, over your clicks only (never old Practice / Test trades or adopted positions). Negative = live edge worse than expected.
         public static void Decay(out int n, out double z)
         {
             List<PXTrade> tr;
             int window = PXStore.I("DecayWindow", 100);
-            // the trades of the present mode only (never old Practice / Test trades or adopted positions)
-            string mode = PXEngine.IsAuto ? "FairValue" : "Manual";
-            lock (PXStore.Gate) { tr = PXStore.Trades.Where(t => t.Strategy == mode).ToList(); }
+            lock (PXStore.Gate) { tr = PXStore.Trades.Where(t => t.Strategy == "Manual").ToList(); }
             tr = tr.Skip(Math.Max(0, tr.Count - window)).ToList();
             n = tr.Count; z = 0;
             if (n < 30) return;
@@ -2505,6 +2503,23 @@ namespace NinjaTrader.NinjaScript.AddOns
             return c;
         }
 
+        // The strategy's stop in points (0 = none: the Stop column of the rows). The engine sets it from the last days' ranges.
+        public static double StrategyRange;
+        public static double StrategyStop()
+        {
+            double p = PXStore.D("StopRangePct", 0.15);
+            if (StrategyRange <= 0 || p <= 0 || PXEngine.AlertRule == "Off") return 0;
+            return Math.Max(PXSizer.MinStop, Math.Min(StrategyRange * p, Math.Max(PXSizer.MinStop, PXStore.D("MaxStopPts", 100))));
+        }
+        static PXCell[] WithStop(PXCell[] c)
+        {
+            double s = StrategyStop();
+            if (s <= 0) return c;
+            c = (PXCell[])c.Clone();
+            for (int i = 0; i < c.Length; i++) c[i].Stop = s;
+            return c;
+        }
+
         // The full decision for one account: stage -> rule -> risk $, target $, size, stop and target. Used by the engine, the Next up panel and Preview.
         public static PXPlan Plan(PXAccount a, PXFirm f, double eq, double floor, double dayStart, double pv)
         {
@@ -2516,7 +2531,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             double real = RealCost(a.Account, a.Firm, pv); if (real >= 0) z.WinCost = real;
             PXSit s = Sit(a, f, eq, floor, dayStart);
             int forced = Array.IndexOf(Stages, NewStage(a.ForceStage));
-            PXSize o = z.Size(cells, ref s, forced);
+            PXSize o = z.Size(WithStop(cells), ref s, forced);
             p.Stage = Stages[o.Stage];
             PXRiskRule r = FindRule(p.Stage, a.SizeK, a.Firm);
             p.Rule = p.Stage + " " + (string.IsNullOrWhiteSpace(r.Firm) ? "any firm" : r.Firm.Trim());
@@ -2554,7 +2569,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             s.DayStart = s.Eq; s.Floor = Math.Min(s.Eq - f.MaxDrawdown, lockAt);
             if (stage == 3) s.Floor = f.PayoutLocksFloor ? lockAt : Math.Min(lockAt, z.Init + (c[1].UpTo > 0 ? c[1].UpTo : z.CycleGoal(ref s)) - f.MaxDrawdown);
-            PXSize o = z.Size(c, ref s, stage);
+            PXSize o = z.Size(WithStop(c), ref s, stage);
             return o.Qty < 1 ? (stage == 3 ? "none: the largest payout empties the account, request less to keep trading it" : "") : o.Qty + " MNQ, risk $" + o.Risk.ToString("N0", CultureInfo.InvariantCulture) + " to make $" + o.Win.ToString("N0", CultureInfo.InvariantCulture) + " (RR " + (o.Win / o.Risk).ToString("0.00", CultureInfo.InvariantCulture) + "), stop " + o.Stop.ToString(CultureInfo.InvariantCulture) + ", target " + o.Tgt.ToString(CultureInfo.InvariantCulture);
         }
     }
@@ -2927,6 +2942,147 @@ namespace NinjaTrader.NinjaScript.AddOns
     }
     #endregion
 
+    #region Strategy: 5 a day
+    public class PXFiveCfg
+    {
+        public int Start, End, Every, HourMin, RangeDays, MaxOpen, MaxBlown;   // Start, End, Due: minutes after midnight, New York
+        public double Clean;
+        public bool LastWeek, LastHour, OpenSide;
+        public int[] Due = new int[0];
+        public string Error = "";                                              // the first setting that cannot be read
+        public bool IsCheck(int m) { return m >= Start && m <= End && (m - Start) % Every == 0; }
+    }
+
+    // Last week's high and low and the average day range, both from full days between 9:30 and 16:00 New York.
+    public class PXLevels
+    {
+        public DateTime For; public int Days; public double High, Low, Range; public string Error = "";
+        public string Text() { return "last week " + Low.ToString("0.##", CultureInfo.InvariantCulture) + " to " + High.ToString("0.##", CultureInfo.InvariantCulture) + ", average range of " + Days + " days " + Range.ToString("0", CultureInfo.InvariantCulture) + " points"; }
+    }
+
+    // THE STRATEGY. Tested on MNQ 2023-2026 (project files: research/five-a-day). Every number comes from the Settings tab.
+    //  1. Side: beyond last week's range follow it; else follow a clean last hour; else the side of today's 9:30 open.
+    //  2. A new trade when none is open. Behind the schedule: one more next to the open trade, on its side.
+    //  3. No new trade when blown accounts + open trades reach the day's limit.
+    // Size and target come from Risk & RR; the stop to aim for is a share of the average range (PXRisk.StrategyStop).
+    public static class PXFive
+    {
+        public static string Clock(int m) { return (m / 60) + ":" + (m % 60).ToString("00"); }
+
+        static bool Time(string s, out int m)
+        {
+            TimeSpan x; bool ok = TimeSpan.TryParseExact((s ?? "").Trim(), @"h\:mm", CultureInfo.InvariantCulture, out x);
+            m = (int)x.TotalMinutes; return ok;
+        }
+
+        public static PXFiveCfg Read()
+        {
+            var c = new PXFiveCfg();
+            Action<string, string> bad = (key, want) => { if (c.Error.Length == 0) c.Error = "the setting " + key + " cannot be used, write " + want; };
+            Func<string, double, double, double, string, double> num = (key, def, lo, hi, want) =>
+            {
+                double v;
+                if (double.TryParse((PXStore.S(key, def.ToString(CultureInfo.InvariantCulture)) ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v) && v >= lo && v <= hi) return v;
+                bad(key, want); return def;
+            };
+            Func<string, bool> yes = key =>
+            {
+                string v = (PXStore.S(key, "true") ?? "").Trim().ToLowerInvariant();
+                if (v != "true" && v != "1" && v != "false" && v != "0") bad(key, "true or false");
+                return v == "true" || v == "1";
+            };
+            string[] h = (PXStore.S("EntryHours", "09:35-13:00") ?? "").Split('-');
+            if (h.Length != 2 || !Time(h[0], out c.Start) || !Time(h[1], out c.End) || c.Start < 571 || c.End > 955 || c.End < c.Start) { bad("EntryHours", "two times between 9:31 and 15:55, like 09:35-13:00"); c.Start = 575; c.End = 780; }
+            c.Every = (int)num("CheckEveryMin", 5, 1, 60, "minutes from 1 to 60");
+            c.HourMin = (int)num("CleanMoveMin", 60, 10, 240, "a multiple of 5 from 10 to 240");
+            if (c.HourMin % 5 != 0) bad("CleanMoveMin", "a multiple of 5 from 10 to 240");
+            c.Clean = num("CleanMovePct", 0.4, 0, 1, "a share from 0 to 1, like 0.4");
+            c.RangeDays = (int)num("StopRangeDays", 14, 2, 20, "days from 2 to 20");
+            num("StopRangePct", 0.15, 0, 1, "a share from 0 to 1, like 0.15");
+            c.MaxOpen = (int)num("MaxOpenTrades", 5, 1, 50, "a number from 1 on");
+            c.MaxBlown = (int)num("StopAfterBlown", 3, 0, 1000, "a number, 0 = no limit");
+            c.LastWeek = yes("LastWeekRule"); c.LastHour = yes("LastHourRule"); c.OpenSide = yes("OpenSideRule");
+            var due = new List<int>();
+            foreach (string x in (PXStore.S("CatchUpTimes", "") ?? "").Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int m;
+                if (x.Trim().Length == 0) continue;
+                if (Time(x, out m)) due.Add(m); else bad("CatchUpTimes", "times like 09:35;10:25;11:15;12:05;13:00");
+            }
+            c.Due = due.OrderBy(x => x).ToArray();
+            return c;
+        }
+
+        // +1 buy, -1 sell, 0 no side. c = today's closes by minute after 9:30 (c[0] = the open), m = minute of the check, New York.
+        public static int Side(PXFiveCfg f, double[] c, int m, double weekHigh, double weekLow, out string why)
+        {
+            why = "";
+            int j = m - 570;
+            if (j < 1 || j >= c.Length || double.IsNaN(c[0])) return 0;
+            double p = c[j];
+            if (f.LastWeek && p > weekHigh) { why = "above last week's high"; return 1; }
+            if (f.LastWeek && p < weekLow) { why = "below last week's low"; return -1; }
+            if (f.LastHour && j >= f.HourMin)
+            {
+                double net = p - c[j - f.HourMin], path = 0;
+                for (int k = j - f.HourMin + 5; k <= j; k += 5) path += Math.Abs(c[k] - c[k - 5]);
+                if (Math.Abs(net) > f.Clean * path) { why = "clean " + (net > 0 ? "rise" : "fall") + " over the last " + f.HourMin + " minutes"; return net > 0 ? 1 : -1; }
+            }
+            if (!f.OpenSide) return 0;
+            why = p < c[0] ? "below the 9:30 open" : "above the 9:30 open";
+            return p < c[0] ? -1 : 1;
+        }
+
+        // What to do at a check: +1 or -1 = tell me to open a trade, 0 = nothing. extra = next to an open trade, because the day is behind schedule.
+        public static int Decide(PXFiveCfg f, int m, int side, int started, int open, int openDir, int blownToday, out bool extra)
+        {
+            extra = false;
+            if (f.MaxBlown > 0 && blownToday + open >= f.MaxBlown) return 0;
+            if (open == 0) return side;
+            if (open >= f.MaxOpen || started >= f.Due.Count(x => x <= m)) return 0;
+            extra = openDir != 0;
+            return openDir;
+        }
+
+        class Day { public double High = double.MinValue, Low = double.MaxValue; public bool Open; public int Late; public bool Full { get { return Open && Late > 20; } } }
+
+        // From 1-minute bars (time = end of the bar, New York). Only days before forDay count, and only full ones: with the first bar and an afternoon.
+        // Holidays and half days are known from the MarketClosures setting; any other missing day means a hole in the data.
+        public static PXLevels Levels(int count, Func<int, DateTime> et, Func<int, double> high, Func<int, double> low, DateTime forDay, int rangeDays)
+        {
+            var l = new PXLevels { For = forDay, Days = rangeDays };
+            var days = new SortedDictionary<DateTime, Day>();
+            for (int i = 0; i < count; i++)
+            {
+                DateTime t = et(i); int m = t.Hour * 60 + t.Minute;
+                if (t.Date >= forDay || m < 571 || m > 960) continue;
+                Day d;
+                if (!days.TryGetValue(t.Date, out d)) days[t.Date] = d = new Day();
+                d.High = Math.Max(d.High, high(i)); d.Low = Math.Min(d.Low, low(i));
+                if (m == 571) d.Open = true;
+                if (m > 900 && m <= 955) d.Late++;
+            }
+            var full = days.Where(x => x.Value.Full).ToList();
+            Func<DateTime, bool> trades = d => d.DayOfWeek != DayOfWeek.Saturday && d.DayOfWeek != DayOfWeek.Sunday && PXCal.EarlyClose(d) == 0 && !PXCal.InClosure(d.AddHours(12));
+            Func<DateTime, bool> have = d => full.Any(x => x.Key == d);
+            Func<DateTime, string> hole = d => "NinjaTrader has no complete prices for " + d.ToString("ddd MMM d", CultureInfo.InvariantCulture) + ". Load the MNQ 1-minute history again, or add the day to MarketClosures if it was a holiday";
+            DateTime last = forDay.AddDays(-1);
+            for (int k = 0; k < 10 && !trades(last); k++) last = last.AddDays(-1);
+            if (!have(last)) { l.Error = hole(last); return l; }
+            DateTime monday = forDay.AddDays(-(((int)forDay.DayOfWeek + 6) % 7)), from = monday.AddDays(-7);
+            for (DateTime d = from; d < from.AddDays(5); d = d.AddDays(1)) if (trades(d) && !have(d)) { l.Error = hole(d); return l; }
+            var week = full.Where(x => x.Key >= from && x.Key < monday).ToList();
+            if (week.Count == 0) { l.Error = "there was no full trading day last week"; return l; }
+            l.High = week.Max(x => x.Value.High); l.Low = week.Min(x => x.Value.Low);
+            var lately = full.Skip(Math.Max(0, full.Count - rangeDays)).ToList();
+            if (lately.Count < rangeDays || (forDay - lately[0].Key).TotalDays > rangeDays * 1.4 + 9)
+            { l.Error = "NinjaTrader has complete prices for only " + full.Count(x => (forDay - x.Key).TotalDays <= rangeDays * 1.4 + 9) + " of the last " + rangeDays + " trading days. Load the MNQ 1-minute history again"; return l; }
+            l.Range = lately.Average(x => x.Value.High - x.Value.Low);
+            return l;
+        }
+    }
+    #endregion
+
     #region Engine
     // Market holiday calendar (CME Globex equity index futures). Times are New York time.
     public static class PXCal
@@ -3057,7 +3213,7 @@ namespace NinjaTrader.NinjaScript.AddOns
     // Before an entry the engine lists what every Accounts-tab account holds or is entering (positions,
     // working entry orders, U7 entries not yet filled) and asks Conflict() whether the new entry would be the
     // opposite side in the same product group. If it would, that side is switched off for the account in the Next up panel,
-    // and an automatic signal goes to the next account in line.
+    // and a signal goes to the next account in line.
     // =====================================================================================
     public static class PXHedge
     {
@@ -3139,7 +3295,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         public int FlatChecks;          // v13.5: Tick checks in a row that saw the account flat while U7 thought it was in a trade
         public int TradesToday, Dir, Qty;
         public string SessionName = "";
-        public Dictionary<string, int> TradesBySession = new Dictionary<string, int>();
         public double StopPts, TgtPts;
         public DateTime EntryTime;
         public string HaltReason = "";
@@ -3172,10 +3327,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         Dictionary<string, Account> accts = new Dictionary<string, Account>();
         static TimeZoneInfo etZone;
 
-        // per-session market state (fair price + opening candle), reset at 18:00 ET trading-day rollover
-        class SessState { public double Fair, OpenBody; public DateTime FairTime; public bool Set, Pending; public int OpenDir, Revs, Signals; }
-        int lastSignalBar = -1000;
-        Dictionary<string, SessState> sess = new Dictionary<string, SessState>();
         DateTime curDate = DateTime.MinValue;
 
         public bool Running;
@@ -3187,28 +3338,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         public int HedgeSkipsToday;   // v13.1: entries skipped by the hedge guard today
         public string LastSignal = "none yet";
         DateTime planDate = DateTime.MinValue;
-        static readonly PXSession manualSess = new PXSession { Name = "MANUAL", Enabled = true, EndTime = 235959 };
-        // false = Manual (default): U7 only trades when you press BUY or SELL
-        public static bool IsAuto { get { return "FairValue".Equals(PXStore.S("Strategy", "Manual").Trim(), StringComparison.OrdinalIgnoreCase); } }
         readonly HashSet<string> skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // accounts you skipped in the Next up panel
-        // signal alerts (Manual mode)
-        static readonly PXSession alertSess = new PXSession { Name = "SIGNAL", Enabled = true, EndTime = 235959 }, testSess = new PXSession { Name = "PLACEHOLDER", Enabled = true, EndTime = 235959 };
+        // signal alerts
         static int alertIds;
         volatile PXAlert alert;
         public int AlertsToday, AlertsTaken, AlertsMissed;
         double takenSec;                             // total seconds from signal to click today
-        public static string AlertRule
-        {
-            get
-            {
-                if (IsAuto) return "Off";            // U7 trades those signals itself
-                string s = PXStore.S("SignalRule", "Placeholder").Trim();
-                return s.Equals("FairValue", StringComparison.OrdinalIgnoreCase) ? "FairValue" : s.Equals("Placeholder", StringComparison.OrdinalIgnoreCase) ? "Placeholder" : "Off";
-            }
-        }
+        // FiveADay or Off
+        public static string AlertRule { get { return "Off".Equals(PXStore.S("SignalRule", "FiveADay").Trim(), StringComparison.OrdinalIgnoreCase) ? "Off" : "FiveADay"; } }
         // The signal that waits for your click now, or null.
         public PXAlert Alert { get { PXAlert a = alert; return a != null && DateTime.Now < a.Until ? a : null; } }
-        static bool ByClick(PXSession s) { return s == manualSess || s == alertSess || s == testSess; }
         string pinned = "";                          // account you picked by hand for the next trade
         DateTime lastClick = DateTime.MinValue;
 
@@ -3224,7 +3363,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (Running || req != null) return;
                 PXStore.LoadOnce();
-                Paused = false; PauseReason = ""; seeded = false; lastSignalBar = -1000;
+                Paused = false; PauseReason = ""; seeded = false; DropLevels();
                 inst = Instrument.GetInstrument(PXStore.S("Instrument", "MNQ 03-27"));
                 if (inst == null) { Status = "Instrument not found: " + PXStore.S("Instrument", "") + " (edit Settings)"; return; }
 
@@ -3257,7 +3396,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (b.Count > 1) { LastBarLocal = DateTime.Now; LastBarEt = ToEt(b.GetTime(b.Count - 2)); }
                 foreach (PXRuntime x in rt.Values) RestoreState(x);
                 seeded = true; Running = true;
-                Status = "Running (" + inst.FullName + ", " + (IsAuto ? "automatic FairValue signals + your clicks" : "manual: trades only when you click; signal rule: " + AlertRule) + ")";
+                Status = "Running (" + inst.FullName + ", " + "trades only when you click; signal rule: " + (AlertRule == "Off" ? "off" : "5 a day") + ")";
+                LoadBlown();
+                LoadLevels();
             }
         }
 
@@ -3383,6 +3524,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                         if (a.Enabled) PXBooks.Reopened(a.Account);
                         lock (PXStore.ConsistencyTarget) { PXStore.ConsistencyTarget.Remove(a.Account); }
                         r.EvalInfo = "";
+                        BlownReplaced(r.Account);
                     }
                     if (!old.Split('|')[1].Equals(a.State) ) { r.Peak = 0; DeletePeak(r); }
                     string no = RowHalt(a);
@@ -3519,7 +3661,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     try { req.Dispose(); } catch { }
                     req = null;
                 }
-                EndAlert("stopped", "");
+                EndAlert("stopped", ""); DropLevels();
                 Running = false; seeded = false; Status = "Stopped";
             }
         }
@@ -3574,17 +3716,16 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         void NewDay(DateTime d)
         {
-            curDate = d; sess = new Dictionary<string, SessState>(); skipped.Clear();
+            curDate = d; skipped.Clear(); day[0] = double.NaN; dayAt = 0; blown.Clear();
             SignalsToday = 0; EntriesToday = 0; ErrorsToday = 0; HedgeSkipsToday = 0;
             AlertsToday = 0; AlertsTaken = 0; AlertsMissed = 0; takenSec = 0;
             foreach (PXRuntime r in rt.Values)
             {
-                r.TradesToday = 0; r.TradesBySession.Clear();
+                r.TradesToday = 0;
                 r.DayStartSet = false; r.HaltedToday = false; r.DayNote = "";
             }
         }
 
-        static int GetN(Dictionary<string, int> d, string k) { int v; return d.TryGetValue(k, out v) ? v : 0; }
 
         void ProcessBar(Bars b, int i, bool live)
         {
@@ -3594,8 +3735,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             int t = et.Hour * 10000 + et.Minute * 100 + et.Second;
             double c = b.GetClose(i), o = b.GetOpen(i);
 
-            List<PXSession> sessions;
-            lock (PXStore.Gate) { sessions = PXStore.Sessions.Where(x => x.Enabled).ToList(); }
             if (live) CheckAccounts();
 
             // Early close / holiday halt today: close every open trade 5 minutes before it.
@@ -3603,84 +3742,163 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (live && early > 0 && t >= PXCal.Minus(early, 5) && t < 180000) FlattenOpenTrades("early close " + early);
             // Daily close (day session only, so a trade placed in the evening is not closed at once)
             if (live && t >= PXStore.I("FlattenTime", 155500) && t < 180000) FlattenOpenTrades("daily close time");
-            string rule = AlertRule;
-            if (!IsAuto && rule != "FairValue")       // Manual: U7 only tells you to press
-            {
-                if (live && i >= b.Count - 2 && rule != "Off" && !Paused && InHours(et))   // newest bar only: no old signals after a data gap
-                {
-                    int dir = RuleSignal(b, i);
-                    if (dir != 0) RaiseAlert(dir, rule, "", c);
-                }
-            }
-
-            // The sessions' fair price and opening candle are followed under every rule, so you can switch rules at any time.
-            foreach (PXSession s in sessions)
-            {
-                SessState st;
-                if (!sess.TryGetValue(s.Name, out st)) { st = new SessState(); sess[s.Name] = st; }
-
-                // The market reopens at 18:00 ET, so no bar closes at 18:00: use the first bar's open as fair price
-                // and that first bar as the opening candle.
-                if (s.FairBarTime == 180000 && t == 180100 && !st.Set)
-                { st.Fair = o; st.FairTime = et.AddMinutes(-1); st.Set = true; st.Pending = false; st.OpenDir = c >= o ? 1 : -1; continue; }
-                if (t == s.FairBarTime) { st.Fair = c; st.FairTime = et; st.Set = true; st.Pending = true; st.OpenDir = 0; continue; }
-                if (st.Set && st.Pending) { st.OpenDir = c >= o ? 1 : -1; st.OpenBody = Math.Abs(c - o); st.Pending = false; continue; }
-                if (!live || !st.Set || st.OpenDir == 0 || (!IsAuto && rule != "FairValue")) continue;
-                if (t >= s.EndTime) { if (IsAuto) FlattenSession(s.Name); continue; }
-                if (t < s.FairBarTime || Paused) continue;
-
-                bool isRev;
-                int sig = GetSignal(b, i, et, s, st, out isRev);
-                if (sig != 0 && isRev && PXStore.B("OneReversionPerSession", true) && st.Revs >= 1) sig = 0;
-                if (sig != 0 && i - lastSignalBar <= PXStore.I("SignalCooldownBars", 2)) sig = 0;
-                if (sig != 0 && !IsAuto)
-                {
-                    st.Signals++; if (isRev) st.Revs++; lastSignalBar = i;
-                    if (i >= b.Count - 2) RaiseAlert(sig, rule, s.Name + (isRev ? " reversion" : " continuation"), c);
-                }
-                else if (sig != 0)
-                {
-                    SignalsToday++; LastSignal = et.ToString("HH:mm") + " " + s.Name + " " + (sig > 0 ? "LONG" : "SHORT") + (isRev ? " reversion" : " continuation");
-                    bool took = TryOne(s, st, sig, et);
-                    if (took) { st.Signals++; if (isRev) st.Revs++; lastSignalBar = i; }
-                    else LastSignal += " (no account took it)";
-                }
-            }
+            int m = et.Hour * 60 + et.Minute;
+            TrackDay(m, o, c);
+            if (live && i >= b.Count - 2) CheckRule(et, m, c);   // newest bar only: no old signals after a data gap
         }
 
-        // =================================================================================
-        // SIGNAL RULE: PUT THE REAL RULE HERE. Called once for every closed 1-minute bar i.
-        // Return +1 = tell me to BUY, -1 = tell me to SELL, 0 = nothing. Stop and target come from Risk & RR.
-        // PLACEHOLDER: the 9-bar average crosses the 21-bar average. It has no edge, it only makes signals to practise with.
-        // =================================================================================
-        static int RuleSignal(Bars b, int i)
+        // ---------------- the 5-a-day strategy: what U7 follows for it. The rules themselves are in PXFive.
+        readonly double[] day = new double[391];     // today's closes by minute after 9:30; [0] = the 9:30 open (NaN = not seen)
+        int dayAt;                                   // last minute filled in
+        readonly List<string> blown = new List<string>();   // accounts that hit their floor today
+        PXLevels levels;                             // last week's high and low and the average range, for curDate
+        BarsRequest hist;
+        DateTime histAsked = DateTime.MinValue;
+
+        void TrackDay(int m, double open, double close)
         {
-            const int fast = 9, slow = 21, back = 150;
-            if (i < 60) return 0;
-            int from = Math.Max(0, i - back);
-            double f = b.GetClose(from), s = f, wasF = f, wasS = s;
-            for (int k = from + 1; k <= i; k++)
+            int j = m - 570;
+            if (j < 1 || j > 390) return;
+            if (j == 1) { day[0] = open; dayAt = 0; }
+            if (double.IsNaN(day[0]) || j <= dayAt) return;
+            for (int k = dayAt + 1; k < j; k++) day[k] = day[dayAt];   // minutes without a trade
+            day[j] = close; dayAt = j;
+        }
+
+        void DropLevels()
+        {
+            BarsRequest h = hist; hist = null; levels = null; histAsked = DateTime.MinValue; PXRisk.StrategyRange = 0; day[0] = double.NaN; dayAt = 0;
+            if (h != null) try { h.Dispose(); } catch { }
+        }
+
+        // Loads about six weeks of 1-minute bars once per trading day; tries again every 2 minutes while something is missing.
+        void LoadLevels()
+        {
+            if (!Running || inst == null || curDate == DateTime.MinValue || AlertRule == "Off") return;
+            int days = PXFive.Read().RangeDays;
+            if (levels != null && levels.For == curDate && levels.Days == days && levels.Error.Length == 0) return;
+            if (levels == null || levels.For != curDate) PXRisk.StrategyRange = 0;   // never yesterday's stop
+            if ((DateTime.Now - histAsked).TotalSeconds < 120 && (hist != null || (levels != null && levels.For == curDate && levels.Days == days))) return;
+            if (hist != null) try { hist.Dispose(); } catch { }
+            DateTime want = curDate; histAsked = DateTime.Now;
+            var q = new BarsRequest(inst, 40000);
+            q.BarsPeriod = new BarsPeriod { BarsPeriodType = BarsPeriodType.Minute, Value = 1 };
+            q.TradingHours = inst.MasterInstrument.TradingHours;
+            q.MergePolicy = MergePolicy.MergeBackAdjusted;   // last week's prices of the old contract, moved to the level of this one
+            hist = q;
+            q.Request((r, ec, msg) =>
             {
-                wasF = f; wasS = s;
-                f += (b.GetClose(k) - f) * 2 / (fast + 1);
-                s += (b.GetClose(k) - s) * 2 / (slow + 1);
+                PXLevels l;
+                try { l = ec != ErrorCode.NoError ? new PXLevels { For = want, Days = days, Error = "NinjaTrader could not load the price history (" + msg + ")" } : PXFive.Levels(r.Bars.Count, i => ToEt(r.Bars.GetTime(i)), i => r.Bars.GetHigh(i), i => r.Bars.GetLow(i), want, days); }
+                catch (Exception ex) { l = new PXLevels { For = want, Days = days, Error = "the price history could not be read (" + ex.Message + ")" }; }
+                lock (gate)
+                {
+                    if (hist != q) return;           // stopped, or asked again since
+                    hist = null;
+                    if (want != curDate) return;     // a new day began meanwhile: the next check asks for it
+                    levels = l; PXRisk.StrategyRange = l.Error.Length == 0 ? l.Range : 0;
+                    PXStore.Log("engine", "LEVELS for " + want.ToString("yyyy-MM-dd") + ": " + (l.Error.Length > 0 ? "NOT USABLE, " + l.Error : l.Text()));
+                }
+                try { r.Dispose(); } catch { }
+            });
+        }
+
+        // A setting or price history that keeps the rule from working ("" = fine or still loading).
+        public string RuleProblem()
+        {
+            if (AlertRule == "Off") return "";
+            string e = PXFive.Read().Error;
+            if (e.Length > 0) return "No signals: " + e;
+            lock (gate)
+            {
+                if (!Running) return "";
+                if (levels != null && levels.For == curDate && levels.Error.Length > 0) return "No signals: " + levels.Error + ". U7 tries again every 2 minutes.";
+                DateTime et = NowEt(); int m = et.Hour * 60 + et.Minute;
+                if (TradingDate(et) == curDate && m >= 573 && m < 960 && MarketOpen(et) && double.IsNaN(day[0])) return "No signals today: the first bar after 9:30 is missing. Press Stop, then Start, to load it again.";
             }
-            return wasF <= wasS && f > s ? 1 : wasF >= wasS && f < s ? -1 : 0;
+            return "";
         }
 
-        // "09:30-15:30" or, across midnight, "18:00-15:30". False if the text cannot be read.
-        public static bool ParseHours(string text, out TimeSpan from, out TimeSpan to)
+        int OpenNow(out int dir)
         {
-            from = to = TimeSpan.Zero;
-            string[] p = (text ?? "").Split('-');
-            return p.Length == 2 && TimeSpan.TryParseExact(p[0].Trim(), @"h\:mm", CultureInfo.InvariantCulture, out from) && TimeSpan.TryParseExact(p[1].Trim(), @"h\:mm", CultureInfo.InvariantCulture, out to);
+            int n = 0; dir = 0; bool mixed = false;
+            foreach (PXRuntime r in rt.Values)
+                if (r.InTrade && !blown.Contains(r.Account)) { n++; if (dir != 0 && r.Dir != dir) mixed = true; dir = r.Dir; }
+            if (mixed) dir = 0;
+            return n;
         }
 
-        static bool InHours(DateTime et)
+        // Trades started today on all accounts together: closed ones from the trade log, plus the open ones.
+        int StartedToday()
         {
-            TimeSpan a, z, n = et.TimeOfDay;
-            if (!ParseHours(PXStore.S("SignalHours", "09:30-15:30"), out a, out z)) return false;   // Health checks says so
-            return a <= z ? n >= a && n < z : n >= a || n < z;
+            int n = rt.Values.Count(r => r.InTrade);
+            lock (PXStore.Gate)
+                for (int i = PXStore.Trades.Count - 1; i >= 0; i--)
+                {
+                    DateTime d = PXPayout.TradingDay(PXStore.Trades[i].Time);
+                    if (d < curDate) break;
+                    if (d == curDate && PXStore.Trades[i].Strategy != "Test") n++;
+                }
+            return n;
+        }
+
+        // Called for every newly closed bar. m = its closing minute, New York.
+        void CheckRule(DateTime et, int m, double price)
+        {
+            if (AlertRule == "Off" || Paused) return;
+            PXFiveCfg c = PXFive.Read();
+            if (!c.IsCheck(m) || et.Date != curDate || PXCal.EarlyClose(et) > 0 || PXCal.InClosure(et)) return;
+            string no = RuleProblem();
+            if (no.Length == 0 && (levels == null || levels.For != curDate)) no = "No signals yet: the price history is still loading.";
+            if (no.Length > 0) { PXStore.Log("engine", et.ToString("HH:mm") + " " + no); return; }
+            string why; int openDir, open = OpenNow(out openDir), started = StartedToday();
+            int side = PXFive.Side(c, day, m, levels.High, levels.Low, out why);
+            bool extra; int go = PXFive.Decide(c, m, side, started, open, openDir, blown.Count, out extra);
+            if (go == 0 || Ready(null).Count == 0) return;
+            if (extra) why = "catch-up, trade " + (started + 1) + " was due by " + PXFive.Clock(c.Due[started]) + ", same side as the open trade";
+            RaiseAlert(go, "5 a day", why, price);
+        }
+
+        // Blown today, kept on disk so that a restart does not forget them.
+        static string BlownPath { get { return Path.Combine(PXStore.Dir, "state", "blown-today.txt"); } }
+        void SaveBlown()
+        {
+            try { Directory.CreateDirectory(Path.GetDirectoryName(BlownPath)); File.WriteAllText(BlownPath, curDate.ToString("yyyy-MM-dd") + ";" + string.Join(";", blown.ToArray())); }
+            catch (Exception ex) { PXStore.Log("engine", "blown-today " + ex.Message); }
+        }
+        void LoadBlown()
+        {
+            try
+            {
+                blown.Clear();
+                if (!File.Exists(BlownPath)) return;
+                string[] p = File.ReadAllText(BlownPath).Trim().Split(';');
+                if (p[0] == curDate.ToString("yyyy-MM-dd")) foreach (string a in p.Skip(1)) if (a.Length > 0 && !blown.Contains(a)) blown.Add(a);
+            }
+            catch (Exception ex) { PXStore.Log("engine", "blown-today " + ex.Message); }
+        }
+        void Blew(PXRuntime r, PXFirm f)
+        {
+            // an account that was already dead when the day began does not count again
+            if (blown.Contains(r.Account) || (r.TradesToday == 0 && r.DayStart - r.Floor < PXRisk.Spent(f))) return;
+            blown.Add(r.Account); SaveBlown();
+            PXStore.Log("engine", "BLOWN today: " + blown.Count + " (" + r.Account + ")");
+        }
+        // The same name goes on with a new balance: today's loss still counts, and it can blow once more.
+        void BlownReplaced(string account)
+        {
+            int i = blown.IndexOf(account);
+            if (i >= 0) { blown[i] = account + " (replaced)"; SaveBlown(); }
+        }
+
+        // Why the day's limit on blown accounts allows no new trade now, or null.
+        string BlownBlock()
+        {
+            int max = PXStore.I("StopAfterBlown", 3), dir, open;
+            if (max <= 0) return null;
+            if (blown.Count >= max) return "Done for today: " + blown.Count + " accounts blew. The limit is StopAfterBlown on the Settings tab.";
+            open = OpenNow(out dir);
+            return blown.Count + open < max ? null : (blown.Count > 0 ? blown.Count + " blown and " : "") + open + " still open. If every open trade loses, that makes " + max + " blown accounts, the limit for one day. Wait until a trade closes.";
         }
 
         void ResetAlerts() { alert = null; AlertsToday = 0; AlertsTaken = 0; AlertsMissed = 0; takenSec = 0; }
@@ -3718,59 +3936,27 @@ namespace NinjaTrader.NinjaScript.AddOns
         // What the panel shows while no signal is waiting.
         public string AlertLine()
         {
-            string rule = AlertRule;
-            if (rule == "Off") return IsAuto ? "" : "Signal rule: off. You decide when to click.";
-            return (rule == "Placeholder" ? "Watching: placeholder rule, " + PXStore.S("SignalHours", "") + " ET. For practice on sim, it has no edge." : "Watching: NY open rule (FairValue).") +
-                "   Today: " + AlertsToday + " signals, " + AlertsTaken + " taken" + (AlertsTaken > 0 ? " (" + (takenSec / AlertsTaken).ToString("F0") + " s on average)" : "") + ", " + AlertsMissed + " not taken.";
+            if (AlertRule == "Off") return "Signal rule: off. You decide when to click.";
+            lock (gate)
+            {
+                if (!Running) return "";
+                string no = RuleProblem();
+                if (no.Length > 0) return no;
+                PXFiveCfg c = PXFive.Read(); DateTime et = NowEt(); int m = et.Hour * 60 + et.Minute, started = StartedToday(), due = c.Due.Count(x => x <= m), dir, max = PXStore.I("StopAfterBlown", 3);
+                string s;
+                if (TradingDate(et) != et.Date || !MarketOpen(et)) s = "5 a day: starts at " + PXFive.Clock(c.Start) + " New York time on the next trading day.";
+                else if (PXCal.EarlyClose(et) > 0) s = "5 a day: no signals today. The market closes early, and the strategy was only tested on full days.";
+                else if (levels == null || levels.For != curDate) s = "5 a day: loading the price history...";
+                else if (m > c.End) s = "5 a day: done for today, the last entry time is " + PXFive.Clock(c.End) + " New York.";
+                else if (m < c.Start) s = "5 a day: the first check is at " + PXFive.Clock(c.Start) + " New York.";
+                else s = "5 a day: watching until " + PXFive.Clock(c.End) + " New York." + (OpenNow(out dir) > 0 && started >= due ? " On schedule, so it waits for the open trade." : "");
+                return s + "   Trades started: " + started + (c.Due.Length > started ? " (number " + (started + 1) + " is due by " + PXFive.Clock(c.Due[started]) + ")" : "") + "   Blown today: " + blown.Count + (max > 0 ? " of " + max : "") +
+                    "   Signals: " + AlertsToday + ", " + AlertsTaken + " taken" + (AlertsTaken > 0 ? " (" + (takenSec / AlertsTaken).ToString("F0") + " s on average)" : "") + ".";
+            }
         }
 
         // Points the price has moved since the signal, in its direction: plus = you would now enter at a worse price.
         public double AlertMove(PXAlert a) { return LastPrice > 0 ? (LastPrice - a.Price) * a.Dir : 0; }
-
-        // =================================================================================
-        // STRATEGY LOGIC (JJ-style fair value) - the only strategy-specific code.
-        // Same logic for every session; each session has its own fair price and opening candle.
-        // Return +1 long, -1 short, 0 none.
-        // =================================================================================
-        int GetSignal(Bars b, int i, DateTime et, PXSession s, SessState st, out bool isReversion)
-        {
-            isReversion = false;
-            int atrN = 14, bos = PXStore.I("BosLookback", 5);
-            if (i < atrN + 2) return 0;
-
-            double o = b.GetOpen(i), c = b.GetClose(i);
-            double body = Math.Abs(c - o), prevBody = Math.Abs(b.GetClose(i - 1) - b.GetOpen(i - 1));
-            double atr = 0;
-            for (int k = i - atrN + 1; k <= i; k++)
-            {
-                double h = b.GetHigh(k), l = b.GetLow(k), pc = b.GetClose(k - 1);
-                atr += Math.Max(h - l, Math.Max(Math.Abs(h - pc), Math.Abs(l - pc)));
-            }
-            atr /= atrN;
-            if (!(body >= PXStore.D("MinBodyAtr", 1.0) * atr && body > prevBody)) return 0;
-
-            double hh = double.MinValue, ll = double.MaxValue;
-            for (int k = i - bos; k <= i - 1; k++) { hh = Math.Max(hh, b.GetHigh(k)); ll = Math.Min(ll, b.GetLow(k)); }
-            bool bull = c > o, bear = c < o, bosUp = c > hh, bosDown = c < ll;
-
-            if (st.OpenDir == 1 && bull && bosUp && c > st.Fair) return 1;
-            if (st.OpenDir == -1 && bear && bosDown && c < st.Fair) return -1;
-
-            bool inRev = (et - st.FairTime).TotalMinutes <= s.ReversionMinutes;
-            double ext = PXStore.D("MinExtensionPoints", 15);
-            if (inRev && bull && bosUp && st.Fair - c >= ext) { isReversion = true; return 1; }
-            if (inRev && bear && bosDown && c - st.Fair >= ext) { isReversion = true; return -1; }
-            return 0;
-        }
-
-        static bool TradesSession(PXAccount a, string name)
-        {
-            string list = string.IsNullOrWhiteSpace(a.Sessions) ? "NY" : a.Sessions;
-            if (list.Trim().Equals("ALL", StringComparison.OrdinalIgnoreCase)) return true;
-            foreach (string x in list.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries))
-                if (x.Trim().Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
-        }
 
         // ---------------- entries: one signal or click = ONE account
         // Order: Priority column (1, 2, 3 ... then 0 = unnumbered), then fewest trades today, then Funded before Eval, then by name.
@@ -3801,23 +3987,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         int TotalOpen() { int q = 0; foreach (PXRuntime r in rt.Values) if (r.InTrade) q += r.Qty; return q; }
 
-        // Automatic signal (Strategy = FairValue): firms marked Allowed only.
-        bool TryOne(PXSession s, SessState st, int sig, DateTime et)
-        {
-            var elig = Ready(null).Where(x =>
-            {
-                PXFirm f = PXStore.FindFirm(x.Value.Firm);
-                return f != null && f.AutoAllowed && TradesSession(x.Value, s.Name)
-                    && GetN(x.Key.TradesBySession, s.Name) < x.Value.MaxTradesPerSession && (et - st.FairTime).TotalMinutes >= x.Value.StartOffsetMin;
-            });
-            var ordered = InLine(elig);
-            if (ordered.Count == 0) { PXStore.Log("engine", "SIGNAL [" + s.Name + "] no account left to take it"); return false; }
-            int maxTotal = PXStore.I("MaxTotalContracts", 0), open = TotalOpen();
-            foreach (var x in ordered)
-                if (Enter(x.Key, s, sig, maxTotal, open) > 0) return true;   // first account that can size it takes it
-            return false;
-        }
-
         // ---------------- manual trading: the Next up panel and the BUY / SELL buttons
         // Why no trade may be opened at all right now, or null.
         string EntryBlock()
@@ -3828,6 +3997,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             int t = et.Hour * 10000 + et.Minute * 100 + et.Second, flat = PXStore.I("FlattenTime", 155500), early = PXCal.EarlyClose(et);
             if (t >= flat && t < 180000) return "After the daily close time (" + (flat / 10000) + ":" + ((flat / 100) % 100).ToString("00") + " ET). Trading opens again at 18:00 ET.";
             if (early > 0 && t >= PXCal.Minus(early, 5) && t < 180000) return "The market closes early today.";
+            string limit = BlownBlock();
+            if (limit != null) return limit;
             double age = (DateTime.Now - LastPriceTime).TotalSeconds;
             if (age > 60 * Math.Max(1, PXStore.I("HeartbeatMinutes", 3))) return "No live price" + (LastPriceTime == DateTime.MinValue ? " yet." : " for " + (age / 60).ToString("F0") + " minutes.") + " Check the data connection, or the market is closed.";
             return null;
@@ -3917,7 +4088,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string hedge = dir > 0 ? n.BuyBlock : n.SellBlock;
                 if (hedge.Length > 0) return no + "it would hedge. " + hedge;
                 lastClick = DateTime.Now;
-                int q = Enter(r, al == null ? manualSess : al.IsTest ? testSess : alertSess, dir, PXStore.I("MaxTotalContracts", 0), TotalOpen());
+                int q = Enter(r, al == null ? "MANUAL" : "SIGNAL", dir, PXStore.I("MaxTotalContracts", 0), TotalOpen());
                 if (q < 1) return no + "see logs\\" + n.Account + ".log for the reason.";
                 skipped.Clear(); pinned = "";
                 if (al != null) EndAlert("taken", n.Account);
@@ -3999,7 +4170,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             lock (PXStore.Gate) { return PXStore.Accounts.FirstOrDefault(x => x.Account == name); }
         }
 
-        int Enter(PXRuntime r, PXSession s, int sig, int maxTotal, int totalOpen)
+        int Enter(PXRuntime r, string from, int sig, int maxTotal, int totalOpen)
         {
             PXAccount a = AccountRow(r.Account);
             if (a == null) return 0;
@@ -4023,7 +4194,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (qty < 1)
             {
                 PXStore.Log(r.Account, "SKIP [" + plan.Stage + "] " + plan.Note + " buffer=" + buffer.ToString("F0"));
-                if (!ByClick(s)) r.TradesBySession[s.Name] = a.MaxTradesPerSession;   // skip the rest of this session
                 return 0;
             }
 
@@ -4033,14 +4203,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!double.TryParse(ew, NumberStyles.Float, CultureInfo.InvariantCulture, out winP) || winP <= 0 || winP >= 1)
                 winP = Math.Min(0.95, (1 + PXStore.D("ExpectedEdgeR", 0)) / (1 + Math.Max(0.1, plan.Rr)));
             r.Dir = sig; r.Qty = qty; r.StopPts = plan.StopPts; r.TgtPts = plan.TgtPts; r.Rr = plan.Rr; r.Stage = plan.Stage;
-            r.StratName = s == testSess ? "Placeholder" : ByClick(s) ? "Manual" : "FairValue";
+            r.StratName = "Manual";
             r.PlannedRisk = plan.RiskUsd * qty / plan.Qty;
             r.NewFills(); r.Aim = plan.Aim * qty / plan.Qty; r.AimQty = qty; r.WinCost = plan.Cost; r.Exact = plan.Exact && qty == plan.Qty;
             r.ExpR = winP * plan.Rr - (1 - winP);
             r.RealizedAtEntry = ac.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
-            r.ExitsPlaced = false; r.InTrade = true; r.EntryTime = DateTime.Now; r.SessionName = s.Name;
+            r.ExitsPlaced = false; r.InTrade = true; r.EntryTime = DateTime.Now; r.SessionName = from;
             r.TradesToday++;
-            r.TradesBySession[s.Name] = GetN(r.TradesBySession, s.Name) + 1;
 
             try
             {
@@ -4048,7 +4217,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     OrderEntry.Manual, TimeInForce.Day, qty, 0, 0, "", "PB-entry", Core.Globals.MaxDate, null);
                 ac.Submit(new[] { o });
                 EntriesToday++;
-                PXStore.Log(r.Account, "ENTRY [" + s.Name + "] " + (sig > 0 ? "Long" : "Short") + " stage=" + plan.Stage + " (" + plan.Why + ") qty=" + qty +
+                PXStore.Log(r.Account, "ENTRY [" + from + "] " + (sig > 0 ? "Long" : "Short") + " stage=" + plan.Stage + " (" + plan.Why + ") qty=" + qty +
                     " stop=" + plan.StopPts + " tgt=" + Math.Round(r.TgtPts, 2) + " RR=" + plan.Rr + " risk=$" + Math.Round(r.PlannedRisk) +
                     (plan.Note.Length > 0 ? " note: " + plan.Note : "") + " buffer=" + buffer.ToString("F0"));
                 return qty;
@@ -4057,7 +4226,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 r.InTrade = false;
                 r.TradesToday = Math.Max(0, r.TradesToday - 1);
-                r.TradesBySession[s.Name] = Math.Max(0, GetN(r.TradesBySession, s.Name) - 1);
                 ErrorsToday++;
                 PXStore.Log(r.Account, "ENTRY FAILED " + ex.Message);
                 return 0;
@@ -4221,7 +4389,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             PXStats.Decay(out n, out z);
             if (n >= 30 && z < -PXStore.D("DecayZ", 2.5) && !Paused)
             {
-                PXStore.AddTodo("EDGE DECAY ALARM: live results are " + Math.Abs(z).ToString("F1") + " standard errors below expected over last " + n + (IsAuto ? " automatic" : " manual") + " trades");
+                PXStore.AddTodo("EDGE DECAY ALARM: live results are " + Math.Abs(z).ToString("F1") + " standard errors below expected over last " + n + " trades");
                 if (PXStore.B("AutoPause", true)) { Paused = true; PauseReason = "edge decay"; }
             }
         }
@@ -4236,6 +4404,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     if (!Running) return;
                     if (alert != null && Alert == null) EndAlert("missed", "");
                     ConnectMissing();
+                    LoadLevels();
                     CheckAccounts();
                     GuardBrackets();
                     if (planDate != DateTime.Now.Date) { planDate = DateTime.Now.Date; PXPlanner.Build(); RollCheck(true); }
@@ -4377,7 +4546,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (gone || (eq - r.Floor < PXRisk.Spent(f) && !open))
             {
                 PXStore.AddAction(2, "BUY REPLACEMENT", r.Account, a.Firm, a.SizeK + "K " + a.State + (gone ? " breached" : " used up: only $" + (eq - r.Floor).ToString("F0") + " of room left, too little to trade. The firm still counts it as open until you close or reset it there") + ". 1) Buy a replacement at the firm. 2) Connect it in NinjaTrader. 3) Accounts tab: Import, set Firm/State/StartBalance, tick Enabled. 4) Untick Enabled on this breached row.");
-                PXBooks.Failed(a);
+                PXBooks.Failed(a); Blew(r, f);
                 HaltAccount(r, ac, "breached"); return;
             }
             double profit = eq - a.StartBalance;
@@ -4644,17 +4813,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
-        // Automatic sessions close their own trades at the session's end; your manual trades stay open until FlattenTime.
-        void FlattenSession(string name)
-        {
-            foreach (KeyValuePair<string, Account> kv in accts)
-            {
-                PXRuntime r;
-                if (!rt.TryGetValue(kv.Key, out r) || !r.InTrade || r.SessionName != name) continue;
-                try { FlatAcct(kv.Value); } catch { }
-            }
-        }
-
         public void FlattenAll()
         {
             foreach (KeyValuePair<string, Account> kv in accts)
@@ -4889,10 +5047,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (other.Count > 0) add(1, "Open position in another contract (not managed by U7, close it by hand): " + string.Join(", ", other.Take(4).ToArray()));
                 if (ErrorsToday > 0) add(1, ErrorsToday + " order error(s) today. See logs\\<account>.log and the To-Do tab.");
                 add(0, "Today: " + SignalsToday + " signals, " + EntriesToday + " entries, " + HedgeSkipsToday + " hedge-guard skips. Last signal: " + LastSignal);
-                if (Running && !IsAuto && !Paused) add(0, "Manual mode: U7 opens nothing by itself. It still closes trades at the daily close time, on a firm limit, or when a stop is missing.");
-                TimeSpan hf, ht;
-                if (AlertRule == "Placeholder" && !ParseHours(PXStore.S("SignalHours", ""), out hf, out ht)) add(1, "SignalHours cannot be read, so there are no signals. Write it like 09:30-15:30.");
-                if (Running && IsAuto) add(0, "Automatic FairValue signals are on for firms marked Allowed. Manual only firms trade on your clicks.");
+                if (Running && !Paused) add(0, "U7 opens nothing by itself. It still closes trades at the daily close time, on a firm limit, or when a stop is missing.");
+                string rp = RuleProblem();
+                if (rp.Length > 0) add(1, rp);
+                else if (Running && AlertRule != "Off" && levels != null && levels.For == curDate) add(0, "5 a day: " + levels.Text() + (PXRisk.StrategyStop() > 0 ? ", so a stop of about " + PXRisk.StrategyStop().ToString("0") + " points" : ""));
                 int high; lock (PXStore.Gate) { high = PXStore.Todos.Count(t => !t.Done && t.Priority == 1); }
                 if (high > 0) add(1, high + " HIGH item(s) waiting on the To-Do tab.");
             }
@@ -5043,7 +5201,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         ObservableCollection<PXFirm> firms;
         ObservableCollection<PXRiskRule> rules;
         ObservableCollection<PXGoal> goals;
-        ObservableCollection<PXSession> sessionRows;
         ObservableCollection<PXSetting> settings;
         ObservableCollection<PXLedger> ledger;
         ObservableCollection<PXMonthly> monthly;
@@ -5065,7 +5222,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         TextBlock openHead;
         int fastTicks;
         // signal bar and small view
-        static readonly string[] RuleKeys = { "Placeholder", "FairValue", "Off" }, RuleNames = { "Test rule (no edge)", "NY open rule", "Off" };
+        static readonly string[] RuleKeys = { "FiveADay", "Off" }, RuleNames = { "5 a day", "Off" };
         ComboBox ruleBox;
         CheckBox soundBox, popupBox;
         bool syncing;
@@ -5076,7 +5233,6 @@ namespace NinjaTrader.NinjaScript.AddOns
         Point? smallAt;
         // tables
         System.Windows.Data.ListCollectionView settingsView;
-        Expander sessionsExp;
         CheckBox allFirms;
         readonly HashSet<PXFirm> newFirms = new HashSet<PXFirm>();
         DataGrid accountGrid;
@@ -5128,14 +5284,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                 firms = new ObservableCollection<PXFirm>(PXStore.Firms);
                 rules = new ObservableCollection<PXRiskRule>(PXStore.Rules);
                 goals = new ObservableCollection<PXGoal>(PXStore.Goals);
-                sessionRows = new ObservableCollection<PXSession>(PXStore.Sessions);
-                settings = new ObservableCollection<PXSetting>(PXStore.Settings.OrderBy(x => x.Group).ThenBy(x => x.Key));
+                settings = new ObservableCollection<PXSetting>(PXStore.Settings.OrderBy(x => x.Group).ThenBy(x => PXStore.SettingOrder(x.Key)).ThenBy(x => x.Key));
                 ledger = new ObservableCollection<PXLedger>(PXStore.Ledger.OrderByDescending(x => x.Date));
                 monthly = new ObservableCollection<PXMonthly>(PXBooks.Monthly);
                 steps = new ObservableCollection<PXStep>(PXBooks.Steps);
             }
             RefreshNames();
-            foreach (var c in new System.Collections.Specialized.INotifyCollectionChanged[] { accounts, firms, rules, goals, sessionRows, settings, ledger, monthly, steps })
+            foreach (var c in new System.Collections.Specialized.INotifyCollectionChanged[] { accounts, firms, rules, goals, settings, ledger, monthly, steps })
                 c.CollectionChanged += (s, e) => MarkDirty();
         }
 
@@ -5417,7 +5572,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         void BuildSignalBar(Panel top)
         {
             top.Children.Add(new TextBlock { Text = "Signal rule", Foreground = White, Margin = new Thickness(6, 9, 4, 4) });
-            ruleBox = new ComboBox { ItemsSource = RuleNames, Width = 160, Margin = new Thickness(0, 4, 8, 4), ToolTip = "What U7 watches for you. Test rule = only for trying out the alerts on sim. You can switch at any time." };
+            ruleBox = new ComboBox { ItemsSource = RuleNames, Width = 160, Margin = new Thickness(0, 4, 8, 4), ToolTip = "What U7 watches for you. Its numbers are on the Settings tab. Off = no signals. You can switch at any time." };
             soundBox = new CheckBox { Content = "Sound", Foreground = White, Margin = new Thickness(4, 9, 8, 4) };
             popupBox = new CheckBox { Content = "Pop-up", Foreground = White, Margin = new Thickness(4, 9, 8, 4) };
             SyncSignalBar();
@@ -5442,9 +5597,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             syncing = true;
             try
             {
-                bool auto = PXEngine.IsAuto;
                 if (!ruleBox.IsDropDownOpen) ruleBox.SelectedIndex = Array.IndexOf(RuleKeys, PXEngine.AlertRule);
-                ruleBox.IsEnabled = !auto;
                 soundBox.IsChecked = PXStore.B("SignalSound", true); popupBox.IsChecked = PXStore.B("SignalPopup", true);
             }
             finally { syncing = false; }
@@ -5468,10 +5621,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         void RefreshSettingsView()
         {
             if (settingsView == null) return;
-            if (sessionsExp != null) sessionsExp.Visibility = FairRows ? Visibility.Visible : Visibility.Collapsed;
             if (!settingsView.IsEditingItem && !settingsView.IsAddingNew) settingsView.Refresh();
         }
-        static bool FairRows { get { return PXEngine.IsAuto || PXEngine.AlertRule == "FairValue"; } }
 
         // ---------------- small view: the same trade panel, moved to a small window on top of the others
         void ShowSmall()
@@ -5619,7 +5770,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Refresh();
                 if (a != null && Interlocked.Exchange(ref popupFor, a.Id) != a.Id)
                 {
-                    if (PXStore.B("SignalPopup", true) && small == null) ShowPopup(a);   // the small view is on top already else if (PXStore.B("SignalSound", true)) Beep(a.Dir);
+                    if (PXStore.B("SignalPopup", true) && small == null) ShowPopup(a);   // the small view is on top already
+                    else if (PXStore.B("SignalSound", true)) Beep(a.Dir);
                 }
             }
             if (a != null)
@@ -5629,7 +5781,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 lit.Content = a.Side + "\n" + Left(a);
                 if (lit.IsEnabled) lit.Opacity = on ? 1 : 0.6;
                 double mv = PXEngine.I.AlertMove(a);
-                string text = a.Side + " signal" + (a.Note.Length > 0 ? " (" + a.Note + ")" : "") + ": press " + a.Side + " within " + Left(a) + "." + (a.IsTest ? " Placeholder rule, sim only." : "") +
+                string text = a.Side + " signal" + (a.Note.Length > 0 ? " (" + a.Note + ")" : "") + ": press " + a.Side + " within " + Left(a) + "." +
                     " Price since the signal: " + (Math.Abs(mv) < 0.01 ? "the same" : Math.Abs(mv).ToString("0.##") + " points " + (mv > 0 ? "worse" : "better")) + ".";
                 signalText.Text = text;
                 if (popup != null && !popSample) popInfo.Text = text;
@@ -6014,12 +6166,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             g.Columns.Add(TCol("Payouts taken", "PayoutsTaken"));
             g.Columns.Add(TCol("Priority (1 = first)", "Priority", "Who is next in line first. 0 = after numbered accounts"));
             g.Columns.Add(TCol("Max trades / day (0 = no limit)", "MaxTradesPerDay", "The account leaves the line for today after this many trades"));
-            if (PXEngine.IsAuto)
-            {
-                g.Columns.Add(TCol("Max trades / session", "MaxTradesPerSession"));
-                g.Columns.Add(CCol("Sessions", "Sessions", new[] { "NY", "PM", "6PM", "8PM", "NY;PM", "6PM;8PM", "NY;PM;6PM;8PM", "ALL" }, "FairValue strategy only"));
-                g.Columns.Add(TCol("Entry delay (min)", "StartOffsetMin", "FairValue: minutes after the open before this account may enter"));
-            }
             g.Columns.Add(TCol("Initial balance $ (0 = size)", "InitialBalance", "The trailing drawdown stops here"));
             g.Columns.Add(CCol("Force stage (testing)", "ForceStage", new[] { "" }.Concat(PXRisk.Stages).ToArray(), "Leave blank. Only for testing one Risk & RR row"));
             g.LoadingRow += (s, e) =>
@@ -6038,7 +6184,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             var passed = Btn("Eval passed\u2026", phase(false), "Select the eval's row first. Sets up the funded account and logs the activation fee.", Blue);
             var paidBtn = Btn("Payout taken\u2026", phase(true), "Select the funded account's row first. Starts the next payout cycle and logs the payout.", Blue);
             // rarely needed columns: hidden, unless one of them is in use
-            var rare = g.Columns.Where(c => new[] { "ProfitTarget", "PayoutThreshold", "InitialBalance", "ForceStage", "MaxTradesPerSession", "Sessions", "StartOffsetMin" }.Contains(PathOf(c))).ToList();
+            var rare = g.Columns.Where(c => new[] { "ProfitTarget", "PayoutThreshold", "InitialBalance", "ForceStage" }.Contains(PathOf(c))).ToList();
             var more = new CheckBox { Content = "Show more columns", Foreground = White, Margin = new Thickness(10, 9, 4, 4), ToolTip = "Own profit target, payout goal, initial balance and test stage",
                 IsChecked = accounts.Any(a => a.ProfitTarget > 0 || a.PayoutThreshold > 0 || a.InitialBalance > 0 || !string.IsNullOrEmpty(a.ForceStage)) };
             Action showRare = () => { foreach (DataGridColumn c in rare) c.Visibility = more.IsChecked == true ? Visibility.Visible : Visibility.Collapsed; };
@@ -6144,7 +6290,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             g.Columns.Add(TCol("Company", "Company"));
             g.Columns.Add(TCol("Plan / account type", "Plan", "e.g. Flex, Pro, Select Flex, Growth, Rapid"));
             g.Columns.Add(TCol("Size K", "SizeK"));
-            g.Columns.Add(CCol("Trading", "Automation", new[] { "Allowed", "Manual only", "Banned" }, "Allowed = your clicks and automatic signals. Manual only = your clicks only (the firm bans bots). Banned = never traded."));
+            g.Columns.Add(CCol("Trading", "Automation", new[] { "Allowed", "Manual only", "Banned" }, "Allowed = the firm lets you run a bot too. Manual only = your clicks only (the firm bans bots). U7 trades both on your clicks. Banned = never traded."));
             g.Columns.Add(new DataGridTextColumn { Header = "All-in plan", IsReadOnly = true, Binding = new System.Windows.Data.Binding("AllIn") { Mode = System.Windows.Data.BindingMode.OneWay }, Width = new DataGridLength(230) });
             g.Columns.Add(TCol("Eval profit target $", "ProfitTarget", "Used for every eval on this plan unless the account sets its own target."));
             g.Columns.Add(TCol("Eval consistency %", "EvalConsistencyPct", "Eval: best day must be at most this % of total profit to pass (0 = no rule)."));
@@ -6183,7 +6329,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             allFirms = new CheckBox { Content = "Show all firms", Foreground = White, Margin = new Thickness(10, 9, 4, 4), ToolTip = "Off = only the firm plans your accounts use" };
             allFirms.Click += (s, e) => { try { g.CommitEdit(DataGridEditingUnit.Row, true); } catch { } RefreshFirmView(); };
             g.IsVisibleChanged += (s, e) => { if (g.IsVisible) RefreshFirmView(); };
-            return Editor(firms, () => { var x = new PXFirm(); newFirms.Add(x); return x; }, g, "Green = your clicks and automatic signals · Blue = your clicks only · Red = never traded. The notes column says where each row came from and when: check the firm's page before you buy.", allFirms);
+            return Editor(firms, () => { var x = new PXFirm(); newFirms.Add(x); return x; }, g, "Green = the firm allows bots too · Blue = your clicks only · Red = never traded. The notes column says where each row came from and when: check the firm's page before you buy.", allFirms);
         }
 
         // ---------------- Risk & RR
@@ -6718,7 +6864,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch { }
         }
 
-        // ---------------- Settings (with Sessions and the reset buttons)
+        // ---------------- Settings (with the reset buttons)
         UIElement BuildSettings()
         {
             var g = NewGrid(true);
@@ -6732,7 +6878,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             g.Columns.Add(info);
             g.RowHeight = double.NaN;
             var view = settingsView = new System.Windows.Data.ListCollectionView(settings);
-            view.Filter = o => { string gr = ((PXSetting)o).Group; return !gr.StartsWith("9") && (FairRows || !gr.StartsWith("6")); };
+            view.Filter = o => { string gr = ((PXSetting)o).Group; return !gr.StartsWith("9"); };
             view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription("Group"));
             string xaml = "<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
                 "<TextBlock FontWeight='Bold' FontSize='13' Margin='4,10,4,2' Text='{Binding Name}'/></DataTemplate>";
@@ -6740,7 +6886,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             var main = new DockPanel();
             var top = new WrapPanel();
-            top.Children.Add(Btn("✔  Save & apply", (s, e) => SaveAndApply(), "Saves settings and sessions and gives them to the running engine.", Green));
+            top.Children.Add(Btn("✔  Save & apply", (s, e) => SaveAndApply(), "Saves the settings and gives them to the running engine.", Green));
             top.Children.Add(Btn("Open data folder", (s, e) => { try { System.Diagnostics.Process.Start(PXStore.Dir); } catch { } }, "Logs, CSV files and state are here."));
             top.Children.Add(Label("Change a Value, then Save & apply. Instrument changes need Stop then Start.", 12, false, Soft));
             DockPanel.SetDock(top, Dock.Top);
@@ -6758,29 +6904,6 @@ namespace NinjaTrader.NinjaScript.AddOns
             DockPanel.SetDock(dangerBox, Dock.Bottom);
             main.Children.Add(dangerBox);
 
-            {
-                // sessions of the FairValue rule
-                var sg = NewGrid(true);
-                sg.Columns.Add(TCol("Session", "Name"));
-                sg.Columns.Add(KCol("On", "Enabled"));
-                sg.Columns.Add(TCol("Fair price bar (ET HHmmss)", "FairBarTime"));
-                sg.Columns.Add(TCol("End time (ET HHmmss)", "EndTime"));
-                sg.Columns.Add(TCol("Reversion window (min)", "ReversionMinutes"));
-                sg.MaxHeight = 190;
-                var sdock = new DockPanel();
-                var stop = new WrapPanel();
-                stop.Children.Add(Btn("+  Add session", (s, e) => sessionRows.Add(new PXSession { Name = "New" })));
-                stop.Children.Add(Btn("−  Delete selected", (s, e) => { foreach (PXSession x in sg.SelectedItems.Cast<object>().OfType<PXSession>().ToList()) sessionRows.Remove(x); }));
-                DockPanel.SetDock(stop, Dock.Top);
-                sdock.Children.Add(stop);
-                sg.ItemsSource = sessionRows;
-                sdock.Children.Add(sg);
-                var sexp = new Expander { Header = "Sessions of the FairValue signals", Content = sdock, Margin = new Thickness(4) };
-                sessionsExp = sexp; sexp.Visibility = FairRows ? Visibility.Visible : Visibility.Collapsed;
-                DockPanel.SetDock(sexp, Dock.Bottom);
-                main.Children.Add(sexp);
-            }
-
             g.ItemsSource = view;
             main.Children.Add(g);
             return main;
@@ -6790,8 +6913,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             if (PXEngine.I.Running) { MessageBox.Show("Stop the engine first (Dashboard > Stop).", "U7 - reset", MessageBoxButton.OK, MessageBoxImage.Information); return; }
             string what = everything
-                ? "EVERYTHING will be cleared:\n  • accounts, firms, risk rules, goals, sessions, settings\n  • trades, ledger, To-Do, logs, drawdown state"
-                : "HISTORY will be cleared:\n  • trades, ledger, To-Do, logs, drawdown peaks and day state\n\nKept: accounts, firms, risk rules, goals, sessions, settings.";
+                ? "EVERYTHING will be cleared:\n  • accounts, firms, risk rules, goals, settings\n  • trades, ledger, To-Do, logs, drawdown state"
+                : "HISTORY will be cleared:\n  • trades, ledger, To-Do, logs, drawdown peaks and day state\n\nKept: accounts, firms, risk rules, goals, settings.";
             if (MessageBox.Show(what + "\n\nA backup folder is made first. Continue?", "U7 - reset (step 1 of 2)", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
 
             string word = everything ? "RESET EVERYTHING" : "RESET";
@@ -6888,7 +7011,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXStore.Firms = firms.ToList();
                 PXStore.Rules = rules.ToList();
                 PXStore.Goals = goals.ToList();
-                PXStore.Sessions = sessionRows.ToList();
                 PXStore.Settings = settings.Where(x => !string.IsNullOrWhiteSpace(x.Key)).ToList();
                 PXStore.Ledger = ledger.ToList();
                 PXBooks.Monthly = monthly.ToList();
@@ -6940,12 +7062,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (!e.Running) { head = "STOPPED"; sub = "BUY and SELL are off. Press Start."; }
                 else if (e.Paused) { head = "PAUSED"; sub = e.PauseReason + ". Open trades keep their stop and target."; }
                 else if (level == 2) { head = "PROBLEM"; sub = "See the red lines under Health checks."; }
-                else if (level == 1) { head = (PXEngine.IsAuto ? "RUNNING" : "READY") + " - with warnings"; sub = "See the orange lines under Health checks."; }
-                else { head = PXEngine.IsAuto ? "RUNNING - automatic signals on" : PXEngine.AlertRule == "Off" ? "READY - waiting for your click" : "READY - watching for a signal"; sub = "All checks fine."; }
-                bool closed = e.Running && !e.Paused && level < 2 && !PXEngine.IsAuto && shown != null && shown.Block.Length > 0;
+                else if (level == 1) { string rp = e.RuleProblem(); head = rp.Length > 0 ? "ON - BUT NO SIGNALS" : "READY - with warnings"; sub = rp.Length > 0 ? rp : "See the orange lines under Health checks."; }
+                else { head = PXEngine.AlertRule == "Off" ? "READY - waiting for your click" : "READY - watching for a signal"; sub = "All checks fine."; }
+                bool closed = e.Running && !e.Paused && level < 2 && shown != null && shown.Block.Length > 0;
                 if (closed) { head = "ON - no trade possible right now"; sub = shown.Block; }
                 PXAlert al = e.Alert;
-                if (al != null && !closed && level < 2) { head = al.Side + " SIGNAL - press " + al.Side; sub = al.IsTest ? "Placeholder rule: for practice on sim, it has no edge." : "Rule: " + al.Rule + " " + al.Note; }
+                if (al != null && !closed && level < 2) { head = al.Side + " SIGNAL - press " + al.Side; sub = "Rule: " + al.Rule + ", " + al.Note + "."; }
                 bannerText.Text = head;
                 bannerSub.Text = sub + "     " + DateTime.Now.ToString("HH:mm:ss");
                 banner.Background = !e.Running ? Grey : e.Paused || level == 2 ? Red : level == 1 || closed ? Orange : Green;
