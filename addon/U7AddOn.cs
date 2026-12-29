@@ -24,6 +24,8 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v23 (losses end the account): when a trade risks everything above the drawdown floor, its stop sits on the first tick past the floor, costs
+// not counted, so one full loss breaches the account instead of leaving a few dollars. Targets use the account's real commission once known.
 // v22 (automatic ledger): U7 suggests ledger entries for evals bought, evals passed and funded, payouts and monthly costs; you
 // confirm each one with a tick. Your own prices per plan, export to Excel, tab Results: real results against the plan, bankroll levels.
 // v20 (screen): a trade taken back after a restart shows its real stop, target and risk; an account that used up its trades says "done for today".
@@ -2072,6 +2074,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string Stage = "", Why = "", Rule = "", Note = "";
         public int Qty;
         public double RiskUsd, WinUsd, StopPts, TgtPts, Rr, Buffer, PointValue;   // RiskUsd, WinUsd and Rr are after costs
+        public bool Full;                                                        // a loss ends the account: the stop is past the drawdown floor
         public bool Ok { get { return Qty > 0; } }
         public string Short()
         {
@@ -2089,7 +2092,7 @@ namespace NinjaTrader.NinjaScript.AddOns
     // The situation of one account. Need = eval profit required in total, consistency rule included. Goal > 0 = your own payout threshold.
     public struct PXSit { public bool Funded; public double Eq, Floor, DayStart, Start, Best, Need, Goal; public int Wins, Payouts; }
 
-    public struct PXSize { public int Stage, Qty, Limit; public double Stop, Tgt, Risk, Win, Left; }   // Limit: 0 none, 1 size limit, 2 widest stop, 3 daily loss limit, 4 room used up, 5 waiting for days, 6 farthest target
+    public struct PXSize { public int Stage, Qty, Limit; public double Stop, Tgt, Risk, Win, Left; public bool Full; }   // Limit: 0 none, 1 size limit, 2 widest stop, 3 daily loss limit, 4 room used up, 5 waiting for days, 6 farthest target
 
     // Picks the stage and sizes the trade. The engine and the optimizer both use this one class, so they cannot disagree.
     public class PXSizer
@@ -2097,6 +2100,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public const double Tick = 0.25, MinStop = 6;
         public readonly PXFirm F;
         public readonly double Init, Pv, Cost, Dll, MaxStop, MaxTgt, Spent;
+        public double WinCost;                       // cost of one contract used for the target: the account's real commission once a win has shown it
         readonly double[] caps, scaleAt; readonly int[] scaleQty;
 
         public PXSizer(PXFirm f, double init, double pointValue)
@@ -2104,6 +2108,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             F = f; Init = init; Pv = pointValue;
             Cost = Math.Max(0, PXStore.D("CostPerMicro", 2.24)); MaxStop = Math.Max(MinStop, PXStore.D("MaxStopPts", 100)); MaxTgt = Math.Max(MinStop, PXStore.D("MaxTargetPts", 150));
             Dll = f.DailyLossLimit > 0 ? f.DailyLossLimit * Math.Max(0.1, PXStore.D("DailyLossGuardPct", 0.95) - 0.05) : 0;   // the stop is hit before the guard closes the trade
+            WinCost = Cost;
             Spent = PXRisk.Spent(f);
             caps = new double[12]; for (int i = 0; i < caps.Length; i++) caps[i] = PXRisk.CapFor(f, i);
             var at = new List<double> { double.MinValue };
@@ -2115,6 +2120,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             scaleAt = at.OrderBy(x => x).ToArray();
             scaleQty = scaleAt.Select(x => PXRisk.ScaledMax(f, x)).ToArray();
         }
+
+        // Smallest stop whose loss goes past the room, without counting on commission: sims charge none and firms differ.
+        public static double StopPast(double room, int qty, double pv) { return (Math.Floor(room / qty / pv / Tick + 1e-6) + 1) * Tick; }
 
         public double Cap(int payouts) { return caps[Math.Min(Math.Max(0, payouts), caps.Length - 1)]; }
         int Scaled(double eod) { int q = 0; for (int i = 0; i < scaleAt.Length && eod >= scaleAt[i]; i++) q = scaleQty[i]; return q; }
@@ -2150,6 +2158,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             double risk = c.Mode == 0 ? room : Math.Min(room, c.Mode == 1 ? c.Risk : room * c.Risk), win;
             if (dayLeft < risk) { risk = dayLeft; o.Limit = 3; }
+            if (dayLeft < room && room - risk < Spent && room > 3 * Spent) risk = room - 2 * Spent;   // the daily limit forbids losing it all today: leave enough for a last trade, not a few dollars
             if (risk <= 0) return o;
             double stop0 = c.Stop > 0 ? c.Stop : 50;
             if (o.Stage == 0 && left <= 0.5)
@@ -2177,11 +2186,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (q > max) { q = max; if (o.Limit == 0) o.Limit = 1; }
             if (q < 1) q = 1;
             double stop = Math.Floor(((risk / q - Cost) / Pv + 1e-9) / Tick) * Tick;   // the whole amount is at risk: fewer contracts = wider stop
-            if (stop > MaxStop) { stop = MaxStop; o.Limit = 2; }
+            // everything is at risk, or a loss would leave too little for another trade: put the stop past the floor, so that a loss ends the account
+            if (o.Limit != 5 && dayLeft >= room && (risk >= room - 0.01 || room - q * (Math.Min(stop, MaxStop) * Pv + 1.5 * Cost) < Spent))
+            {
+                int n = q; double past = StopPast(room, n, Pv);
+                if (past > MaxStop && n < max) past = StopPast(room, ++n, Pv);        // one contract more instead of a stop wider than allowed
+                if (past <= MaxStop || room - n * (MaxStop * Pv + 1.5 * Cost) < Spent) { q = n; stop = past; o.Full = true; }
+            }
+            if (stop > MaxStop && !o.Full) { stop = MaxStop; o.Limit = 2; }
             if (stop < MinStop) return o;
-            double tgt = Math.Ceiling(((win / q + Cost) / Pv - 1e-9) / Tick) * Tick;
+            double tgt = Math.Ceiling(((win / q + WinCost) / Pv - 0.002) / Tick) * Tick;   // 0.002: the real commission is known to the cent only
             if (tgt > MaxTgt) { tgt = MaxTgt; o.Limit = 6; }
-            o.Qty = q; o.Stop = stop; o.Tgt = Math.Max(tgt, 1); o.Risk = q * (stop * Pv + Cost); o.Win = q * (o.Tgt * Pv - Cost);
+            o.Qty = q; o.Stop = stop; o.Tgt = Math.Max(tgt, 1); o.Risk = q * (stop * Pv + Cost); if (o.Full) o.Risk = Math.Min(o.Risk, room); o.Win = q * (o.Tgt * Pv - WinCost);
             return o;
         }
     }
@@ -2383,6 +2399,23 @@ namespace NinjaTrader.NinjaScript.AddOns
         public static void SetCycle(string account, int wins, double best) { lock (cycles) cycles[account ?? ""] = new PXCycle { Wins = wins, Best = best }; }
         static PXCycle Cycle(string account) { PXCycle c; lock (cycles) return cycles.TryGetValue(account ?? "", out c) ? c : new PXCycle(); }
 
+        // What one contract really costs on this account, from its last wins at the target (a limit order, so without slippage). -1 = no win yet.
+        // Wins sized with a guess end a few dollars off, and under a 50% consistency rule that already takes another trade.
+        public static double RealCost(string account, double pv)
+        {
+            double most = -1, guess = Math.Max(0, PXStore.D("CostPerMicro", 2.24)); int seen = 0;
+            lock (PXStore.Gate)
+                for (int i = PXStore.Trades.Count - 1; i >= 0 && seen < 5; i--)
+                {
+                    PXTrade t = PXStore.Trades[i];
+                    if (t.Pnl <= 0 || t.Qty <= 0 || t.TgtPts <= 0 || !string.Equals(t.Account, account, StringComparison.OrdinalIgnoreCase)) continue;
+                    double c = t.TgtPts * pv - t.Pnl / t.Qty;
+                    if (c < -0.01 || c > Math.Max(4, 2 * guess)) continue;   // closed by hand, or filled better than the target
+                    seen++; most = Math.Max(most, Math.Max(0, c));
+                }
+            return most;
+        }
+
         static bool IsFunded(PXAccount a) { return "Funded".Equals(a.State, StringComparison.OrdinalIgnoreCase); }
 
         static PXSit Sit(PXAccount a, PXFirm f, double eq, double floor, double dayStart)
@@ -2444,6 +2477,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             string miss; PXCell[] cells = Cells(a.SizeK, a.Firm, out miss);
             if (miss != null) { p.Stage = miss; p.Note = "no Risk & RR row for " + miss; return p; }
             var z = new PXSizer(f, InitialBalance(a), pv);
+            double real = RealCost(a.Account, pv); if (real >= 0) z.WinCost = real;
             PXSit s = Sit(a, f, eq, floor, dayStart);
             int forced = Array.IndexOf(Stages, NewStage(a.ForceStage));
             PXSize o = z.Size(cells, ref s, forced);
@@ -2465,7 +2499,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 case 6: p.Note = "target held at MaxTargetPts, so it takes more than one win"; break;
             }
             if (o.Qty < 1) { if (p.Note.Length == 0) p.Note = "too little room for one contract"; return p; }
-            p.Qty = o.Qty; p.StopPts = o.Stop; p.TgtPts = o.Tgt; p.RiskUsd = o.Risk; p.WinUsd = o.Win; p.Rr = Math.Round(o.Win / o.Risk, 2);
+            p.Qty = o.Qty; p.StopPts = o.Stop; p.TgtPts = o.Tgt; p.RiskUsd = o.Risk; p.WinUsd = o.Win; p.Full = o.Full; p.Rr = Math.Round(o.Win / o.Risk, 2);
             return p;
         }
 
@@ -2560,9 +2594,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // One trade on a random walk. False = the account is gone.
-        bool Trade(ref PXSize o, double u, bool trailing, double lockAt, ref double eq, ref double peak)
+        bool Trade(ref PXSize o, double room, double u, bool trailing, double lockAt, ref double eq, ref double peak)
         {
-            double pv = z.Pv, L = o.Qty * o.Stop * pv, W = o.Qty * o.Tgt * pv, cost = o.Qty * z.Cost;
+            double pv = z.Pv, cost = o.Qty * z.Cost, L = o.Qty * o.Stop * pv, W = o.Qty * o.Tgt * pv;
+            if (o.Full) L = Math.Min(L, Math.Max(pv * PXSizer.Tick, room - cost));   // the firm closes the account at the floor, commission included, before the stop is hit
             if (!trailing)
             {
                 eq += u < L / (L + W) + edge ? W - cost : -L - cost;
@@ -2604,7 +2639,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXSize o = z.Size(r, ref s);
                 if (o.Qty < 1) return false;
                 days++;
-                if (!Trade(ref o, rng.NextDouble(), trailEval, lockAt, ref eq, ref peak)) return false;
+                if (!Trade(ref o, s.Eq - s.Floor, rng.NextDouble(), trailEval, lockAt, ref eq, ref peak)) return false;
                 if (eq - Floor(staticEval, peak, lockAt, false) < z.Spent) return false;
                 best = Math.Max(best, eq - day0);
                 if (!trailEval && eq > peak) peak = eq;
@@ -2627,7 +2662,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 PXSize o = z.Size(r, ref s);
                 if (o.Qty < 1) return paid;
                 days++;
-                if (!Trade(ref o, rng.NextDouble(), trailFunded, lockAt, ref eq, ref peak)) return paid;
+                if (!Trade(ref o, s.Eq - s.Floor, rng.NextDouble(), trailFunded, lockAt, ref eq, ref peak)) return paid;
                 if (eq - Floor(staticFunded, peak, lockAt, locked) < z.Spent) return paid;
                 double pnl = eq - day0;
                 if (pnl > best) best = pnl;
@@ -4260,10 +4295,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             if (r.Halted) return;
 
-            bool gone = eq <= r.Floor + 5;
-            if (gone || (eq - r.Floor < PXRisk.Spent(f) && !r.InTrade && IsFlat(ac)))
+            // with a trade open only a balance under the floor counts: closing a few dollars above it would leave the account alive
+            bool open = r.InTrade || !IsFlat(ac), gone = open ? eq < r.Floor : eq <= r.Floor;
+            if (gone || (eq - r.Floor < PXRisk.Spent(f) && !open))
             {
-                PXStore.AddAction(2, "BUY REPLACEMENT", r.Account, a.Firm, a.SizeK + "K " + a.State + (gone ? " breached" : " used up: only $" + (eq - r.Floor).ToString("F0") + " of room left") + ". 1) Buy a replacement at the firm. 2) Connect it in NinjaTrader. 3) Accounts tab: Import, set Firm/State/StartBalance, tick Enabled. 4) Untick Enabled on this breached row.");
+                PXStore.AddAction(2, "BUY REPLACEMENT", r.Account, a.Firm, a.SizeK + "K " + a.State + (gone ? " breached" : " used up: only $" + (eq - r.Floor).ToString("F0") + " of room left, too little to trade. The firm still counts it as open until you close or reset it there") + ". 1) Buy a replacement at the firm. 2) Connect it in NinjaTrader. 3) Accounts tab: Import, set Firm/State/StartBalance, tick Enabled. 4) Untick Enabled on this breached row.");
                 PXBooks.Failed(a);
                 HaltAccount(r, ac, "breached"); return;
             }
@@ -4387,7 +4423,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (f.EvalConsistencyPct > 0 && best > 0) need = Math.Max(target, best * 100.0 / f.EvalConsistencyPct);
             lock (PXStore.ConsistencyTarget) { PXStore.ConsistencyTarget[a.Account] = need; }
             why = "profit $" + profit.ToString("F0") + " / $" + target.ToString("F0") + ", " + days + " trading day(s), best day $" + best.ToString("F0");
-            if (profit < need)
+            if (profit < need - 0.01)
             {
                 r.EvalInfo = profit >= target ? "target hit but best day $" + best.ToString("F0") + " is over " + f.EvalConsistencyPct + "%: needs $" + need.ToString("F0") + " total" : "";
                 return false;
@@ -4401,6 +4437,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Stop for a position U7 did not size itself: the plan's dollars, spread over the contracts that are open, never wider than the plan's stop.
         static double Guarded(PXPlan p, int qty, double pv)
         {
+            if (p.Full) return Math.Max(2, Math.Min(p.StopPts, PXSizer.StopPast(p.Buffer, Math.Max(1, qty), pv)));
             double pts = p.RiskUsd / Math.Max(1, qty) / pv - PXStore.D("CostPerMicro", 2.24) / pv;
             return Math.Max(2, Math.Floor(Math.Min(p.StopPts, pts) * 4) / 4);
         }

@@ -1,4 +1,4 @@
-# U7 (v22)
+# U7 (v23)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. You decide long or short.
 U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -68,6 +68,12 @@ CostPerMicro). A row for the account's firm plan wins over a row for any firm.
   are 5 winning days; after a payout, back up to $2,000.
 - U7 works out contracts, stop and target from the dollars, for a stop of about 50 points. Fewer contracts allowed = wider stop
   (up to MaxStopPts 100). Targets end at MaxTargetPts 150; a bigger one takes a second win.
+- **A full loss ends the account.** When everything above the floor is at risk, the stop sits on the first tick past the floor, without
+  counting on commission (sims charge none). The same goes for a smaller trade whose loss would leave less than 3% of the drawdown. If the
+  firm allows so few contracts that MaxStopPts gets in the way by a few points, the stop goes that little bit wider. At a daily loss limit
+  the loss is spread so that the last trade still has something worth risking.
+- After its first win at the target U7 knows what the account really pays in commission and uses that for later targets. So two equal
+  wins meet a 50% consistency rule.
 - Always kept: the firm's contract limit, never more than 4 x the target at risk, and at most 90% of a daily loss limit.
 - An account with less than 3% of its drawdown left is taken out of line, with a to-do to replace it.
 - Meant for **one trade per account a day** (Max trades / day = 1 on the Accounts tab).
