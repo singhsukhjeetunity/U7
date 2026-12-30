@@ -1,4 +1,4 @@
-# U7 (v25)
+# U7 (v26)
 
 U7 is a NinjaTrader 8 add-on for trading many prop accounts by hand, one click per trade. U7 tells you when and
 which side (the 5-a-day strategy); you press the button. U7 decides which account takes it, how many contracts, where the stop and target go, and keeps track of drawdowns,
@@ -111,6 +111,13 @@ The first start of v21 replaces the old risk table. The old one is kept as `Risk
 - **Edge check** (Health checks): compares your clicked trades with the expected edge, from 30 trades on. A bad run pauses
   new trades (AutoPause setting).
 - Confirm what waits on the Ledger tab, or Goals and Results are wrong.
+
+## Trade history
+Every closed trade, newest first, sim accounts too: account, side, contracts, entry, exit, stop, target, commission, result, and what ended it.
+Filter by days and by account (all, real, sim, or one); the totals on top follow the filter. Click a column title to sort.
+- It reads Trades.csv, so trades of earlier versions are there too. *Reset history* on the Settings tab empties it.
+- Exit price and *Ended by* are worked out from the result. The exit is empty when U7 did not see the whole commission (for example a trade
+  it took over after a restart). Trades you place outside U7 show only if U7 took them over.
 
 ## Ledger: fills itself in, you confirm
 While the U7 window is open (Start is not needed) U7 watches the balances of your real accounts and puts entries under **To confirm**

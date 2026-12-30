@@ -24,6 +24,7 @@ using NinjaTrader.NinjaScript;
 // One engine runs every prop account from a single MNQ 1-minute feed. No per-account strategy
 // instances. All settings/rules/accounts are edited in the window; CSV files are only storage.
 //
+// v26 (trade history): tab with every closed trade from Trades.csv, with filters and totals. Display only: nothing in signals, sizing or orders changed.
 // v25 (5 a day): U7's own signal rule is now the tested 5-a-day strategy (class PXFive): side from last week's range, a clean last hour or the
 // 9:30 open, checked every 5 minutes from 9:35 to 13:00 New York, with catch-up trades on slow days and a stop for the day after 3 blown accounts.
 // Every number is on the Settings tab. The older rules (test rule, NY open rule, automatic trading) are gone.
@@ -1254,6 +1255,60 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             foreach (PXFirmStat s in res.Values) s.Net = s.Payouts - s.Fees;
             return res.Values.OrderBy(s => s.Firm).ToList();
+        }
+    }
+    #endregion
+
+    #region Trade history
+    // One closed trade as the Trade history tab shows it. Read from Trades.csv; writes nothing.
+    public class PXPast
+    {
+        public DateTime When { get; private set; }      // closing time, this PC's clock
+        public string Account { get; private set; }
+        public string Firm { get; private set; }
+        public string Stage { get; private set; }
+        public string Side { get; private set; }
+        public int Qty { get; private set; }
+        public double Entry { get; private set; }
+        public double? Exit { get; private set; }       // worked out from the result; empty when the commission is not known
+        public double? StopPts { get; private set; }
+        public double? TgtPts { get; private set; }
+        public double? Risk { get; private set; }
+        public double? Fees { get; private set; }
+        public double Pnl { get; private set; }
+        public double? R { get; private set; }
+        public string Ended { get; private set; }       // Target | Stop | Closed early
+        public string From { get; private set; }
+        public bool Sim { get; private set; }
+
+        public PXPast(PXTrade t)
+        {
+            DateTime d; When = DateTime.TryParse(t.Time, CultureInfo.InvariantCulture, DateTimeStyles.None, out d) ? d : DateTime.MinValue;
+            Account = t.Account ?? ""; Firm = t.Firm ?? ""; Stage = string.IsNullOrEmpty(t.Stage) ? t.State ?? "" : t.Stage; Side = t.Side ?? ""; Qty = t.Qty; Entry = t.Entry; Pnl = t.Pnl;
+            StopPts = Some(t.StopPts); TgtPts = Some(t.TgtPts); Risk = Some(t.RiskUsd); R = t.RiskUsd > 0 ? (double?)t.R : null;
+            Sim = PXBooks.IsSim(Account); Ended = "";
+            From = t.Strategy == "Manual" ? "Your click" : t.Strategy == "adopted" ? "Taken over (e.g. restart)" : t.Strategy == "Test" ? "Test trade" : "Older version";
+            if (t.Cost >= 0) Fees = Math.Round(t.Cost * Qty, 2);
+            if (Qty <= 0 || Entry <= 0) return;
+            // dollars per point: 20 on NQ, 2 on MNQ
+            double pv = t.RiskUsd > 0 && t.StopPts > 0 && t.RiskUsd / (Qty * t.StopPts) > 10 ? 20 : 2;
+            double pts = (Pnl + (Fees ?? 0)) / (Qty * pv), near = Fees.HasValue ? 0.5 : 3;
+            if (Fees.HasValue) Exit = Math.Round(Entry + (Side == "Short" ? -pts : pts), 2);
+            if (t.TgtPts > 0 && pts >= t.TgtPts - near) Ended = "Target";
+            else if (t.StopPts > 0 && pts <= near - t.StopPts) Ended = "Stop";
+            else if (t.TgtPts > 0 && t.StopPts > 0) Ended = "Closed early";
+        }
+        static double? Some(double v) { return v > 0 ? (double?)Math.Round(v, 2) : null; }
+
+        public static List<PXPast> All() { lock (PXStore.Gate) return PXStore.Trades.Select(t => new PXPast(t)).OrderByDescending(x => x.When).ToList(); }
+
+        // The choices of the two filters. who: one of Groups or an account name.
+        public static readonly string[] Spans = { "All days", "Today", "This week", "This month", "Last month" }, Groups = { "All accounts", "Real accounts", "Sim accounts" };
+        public bool Fits(int span, string who, DateTime today)
+        {
+            DateTime week = today.AddDays(-(((int)today.DayOfWeek + 6) % 7)), month = new DateTime(today.Year, today.Month, 1);   // weeks start on Monday
+            if (span == 1 && When.Date != today || span == 2 && When < week || span == 3 && When < month || span == 4 && (When < month.AddMonths(-1) || When >= month)) return false;
+            return string.IsNullOrEmpty(who) || who == Groups[0] || (who == Groups[1] ? !Sim : who == Groups[2] ? Sim : who.Equals(Account, StringComparison.OrdinalIgnoreCase));
         }
     }
     #endregion
@@ -5447,6 +5502,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             tabs.Items.Add(new TabItem { Header = "  Accounts  ", Content = BuildAccounts() });
             tabs.Items.Add(new TabItem { Header = "  Firms  ", Content = BuildFirms() });
             tabs.Items.Add(new TabItem { Header = "  Risk & RR  ", Content = BuildRules() });
+            tabs.Items.Add(historyTab = new TabItem { Header = "  Trade history  ", Content = BuildHistory() });
             tabs.Items.Add(ledgerTab = new TabItem { Header = "  Ledger  ", Content = BuildLedger() });
             tabs.Items.Add(resultsTab = new TabItem { Header = "  Results  ", Content = BuildResults() });
             tabs.Items.Add(new TabItem { Header = "  Settings  ", Content = BuildSettings() });
@@ -6543,6 +6599,77 @@ namespace NinjaTrader.NinjaScript.AddOns
             return dock;
         }
 
+        // ---------------- Trade history
+        TabItem historyTab;
+        DataGrid pastGrid;
+        ComboBox pastSpan, pastWho;
+        WrapPanel pastCards;
+        readonly ObservableCollection<PXPast> past = new ObservableCollection<PXPast>();
+        readonly ObservableCollection<string> pastNames = new ObservableCollection<string>(PXPast.Groups);
+        System.Windows.Data.ListCollectionView pastView;
+        int pastSeen = -1;
+        DateTime pastDay;
+
+        UIElement BuildHistory()
+        {
+            var dock = new DockPanel();
+            var top = new WrapPanel { Margin = new Thickness(4, 4, 4, 0) };
+            pastSpan = new ComboBox { ItemsSource = PXPast.Spans, SelectedIndex = 0, Width = 120, Margin = new Thickness(4), VerticalAlignment = VerticalAlignment.Center, ToolTip = "By the day the trade closed" };
+            pastWho = new ComboBox { ItemsSource = pastNames, SelectedIndex = 0, MinWidth = 170, Margin = new Thickness(4), VerticalAlignment = VerticalAlignment.Center, ToolTip = "Everything, only real or only sim accounts, or one account" };
+            pastCards = new WrapPanel();
+            top.Children.Add(pastSpan); top.Children.Add(pastWho); top.Children.Add(pastCards);
+            DockPanel.SetDock(top, Dock.Top); dock.Children.Add(top);
+
+            pastGrid = NewGrid(false);
+            Action<string, string, string, string> col = (head, path, format, tip) => pastGrid.Columns.Add(new DataGridTextColumn { Header = Head(head, tip ?? head), IsReadOnly = true,
+                Binding = new System.Windows.Data.Binding(path) { Mode = System.Windows.Data.BindingMode.OneWay, StringFormat = format }, FontWeight = path == "Pnl" ? FontWeights.Bold : FontWeights.Normal });
+            col("Closed", "When", "ddd MMM d yyyy  HH:mm", "When the trade closed, on this PC's clock");
+            col("Account", "Account", null, null); col("Firm plan", "Firm", null, null); col("Stage", "Stage", null, "Risk stage of the trade (Risk & RR tab)");
+            col("Side", "Side", null, null); col("Contracts", "Qty", null, null);
+            col("Entry", "Entry", "0.00", "Average fill price"); col("Exit", "Exit", "0.00", "Average exit price, worked out from the result. Empty when the commission of the trade is not known.");
+            col("Stop (points)", "StopPts", "0.##", null); col("Target (points)", "TgtPts", "0.##", null);
+            col("Ended by", "Ended", null, "Worked out from the result. Closed early = the Close button, the daily close time, KILL or by hand.");
+            col("Risk $", "Risk", "N0", "Planned loss at the stop"); col("Commission $", "Fees", "N2", "Empty = not known");
+            col("Result $", "Pnl", "N2", "After commission"); col("Result in R", "R", "0.00", "Result divided by the planned risk"); col("Opened by", "From", null, null);
+            pastView = new System.Windows.Data.ListCollectionView(past);
+            pastView.Filter = o => ((PXPast)o).Fits(pastSpan.SelectedIndex, pastWho.SelectedItem as string, DateTime.Today);
+            pastGrid.ItemsSource = pastView;
+            pastGrid.LoadingRow += (s, e) => { PXPast x = e.Row.DataContext as PXPast; if (x == null) return; e.Row.Foreground = Ink; e.Row.Background = x.Pnl > 0 ? RowGreen : x.Pnl < 0 ? RowRed : RowGrey; };
+            dock.Children.Add(pastGrid);
+            pastSpan.SelectionChanged += (s, e) => FilterHistory(); pastWho.SelectionChanged += (s, e) => FilterHistory();
+            dock.IsVisibleChanged += (s, e) => { if (dock.IsVisible) RefreshHistory(true); };
+            return dock;
+        }
+
+        // Filled again only after a new trade, so sorting, selection and scrolling stay.
+        void RefreshHistory(bool now)
+        {
+            if (pastGrid == null || (!now && !historyTab.IsSelected)) return;
+            int n; lock (PXStore.Gate) n = PXStore.Trades.Count;
+            if (n == pastSeen && pastDay == DateTime.Today) return;
+            List<PXPast> all = PXPast.All();
+            if (n > pastSeen && pastSeen > 0) { for (int i = all.Count - pastSeen - 1; i >= 0; i--) past.Insert(0, all[i]); }
+            else { past.Clear(); foreach (PXPast x in all) past.Add(x); }
+            foreach (string a in all.Select(x => x.Account).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x))
+                if (a.Length > 0 && !pastNames.Contains(a, StringComparer.OrdinalIgnoreCase)) pastNames.Add(a);
+            pastSeen = all.Count; pastDay = DateTime.Today;
+            FilterHistory();
+        }
+
+        void FilterHistory()
+        {
+            if (pastView == null) return;
+            pastView.Refresh();
+            List<PXPast> l = pastView.Cast<PXPast>().ToList(), won = l.Where(x => x.Pnl > 0).ToList(), lost = l.Where(x => x.Pnl < 0).ToList();
+            double sum = l.Sum(x => x.Pnl);
+            pastCards.Children.Clear();
+            pastCards.Children.Add(Card("Trades", l.Count.ToString(), Blue, "Closed trades in this list"));
+            pastCards.Children.Add(Card("Won", l.Count == 0 ? "-" : won.Count + "  (" + (100.0 * won.Count / l.Count).ToString("F0") + "%)", Blue, "Trades with a profit after commission"));
+            pastCards.Children.Add(Card("Result", Money(sum), sum >= 0 ? Green : Red, "All results in this list together, after commission"));
+            pastCards.Children.Add(Card("Average win", won.Count == 0 ? "-" : Money(won.Average(x => x.Pnl)), Green, "After commission"));
+            pastCards.Children.Add(Card("Average loss", lost.Count == 0 ? "-" : Money(lost.Average(x => x.Pnl)), Red, "After commission"));
+        }
+
         // ---------------- Ledger: entries waiting for your tick
         class SuggestRow { public Border Box; public PXSuggest S; }
         readonly Dictionary<string, SuggestRow> suggestRows = new Dictionary<string, SuggestRow>();
@@ -7105,6 +7232,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 RefreshLedger();
             }
             catch { }
+            try { RefreshHistory(false); } catch { }
             try { PXBooks.Tick(); RefreshConfirm(); RefreshResults(false); }
             catch (Exception ex) { if (bookError != ex.Message) { bookError = ex.Message; PXStore.Log("ledger", "ERROR " + ex); } }
         }
